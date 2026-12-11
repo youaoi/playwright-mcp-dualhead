@@ -2,6 +2,8 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
+![playwright-mcp-dualhead](./assets/cover.jpg)
+
 [`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) をベースに、**普段はヘッドレスで軽快に動作**し、CAPTCHA・2FA・パスキー・手動ログインなど人の操作が必要な場面だけ**自動で表示ブラウザ（`headed`）へ引き継いでセッションを同期する** MCP ラッパーです。
 
 さらにオプションで、**ディスクに平文パスワードを保存せず都度取得する** Bitwarden / 1Password 自動ログイン（`browser_auto_login`）にも対応しています。

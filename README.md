@@ -2,6 +2,8 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
+![playwright-mcp-dualhead](./assets/cover.jpg)
+
 A smart wrapper around [`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) that runs **headless by default** for speed and stability, and dynamically switches to a **visible browser window (`headed`)** whenever human intervention is needed — for CAPTCHAs, 2FA, passkeys, or manual login — then seamlessly syncs cookies and `localStorage` back to the headless session.
 
 Optionally provides **zero-plaintext, on-demand auto-login** (`browser_auto_login`) backed by **Bitwarden (`bw`)** and **1Password (`op`)**.
