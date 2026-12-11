@@ -1,0 +1,409 @@
+import fs from 'node:fs';
+
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  'co.jp',
+  'ne.jp',
+  'or.jp',
+  'ac.jp',
+  'go.jp',
+  'ed.jp',
+  'co.uk',
+  'org.uk',
+  'com.au',
+  'net.au',
+]);
+
+const cachedStore = {
+  path: null,
+  mtimeMs: -1,
+  entries: [],
+};
+
+export function loadCredentialEntries(filePath) {
+  if (!filePath) return [];
+  try {
+    const stat = fs.statSync(filePath);
+    if (cachedStore.path === filePath && cachedStore.mtimeMs === stat.mtimeMs) {
+      return cachedStore.entries;
+    }
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+    cachedStore.path = filePath;
+    cachedStore.mtimeMs = stat.mtimeMs;
+    cachedStore.entries = entries;
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+export const loadBitwardenEntries = loadCredentialEntries;
+
+export function isAllowedLoginUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol === 'https:') return true;
+    if (
+      url.protocol === 'http:' &&
+      (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isSpecificHostPattern(host) {
+  const clean = String(host || '').toLowerCase().replace(/^www\./, '');
+  if (!clean || !clean.includes('.')) return false;
+  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(clean)) return false;
+  return true;
+}
+
+export function findMatchingEntries(entries, rawUrl) {
+  if (!isAllowedLoginUrl(rawUrl)) return [];
+  let hostname;
+  try {
+    hostname = new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return [];
+  }
+  const bareHost = hostname.replace(/^www\./, '');
+
+  const exactMatches = [];
+  for (const entry of entries) {
+    const isExact = (entry.hosts ?? []).some((h) => {
+      const target = String(h).toLowerCase();
+      return target === hostname || target.replace(/^www\./, '') === bareHost;
+    });
+    if (isExact) exactMatches.push(entry);
+  }
+  if (exactMatches.length > 0) return exactMatches;
+
+  let bestLen = 0;
+  let subMatches = [];
+  for (const entry of entries) {
+    for (const h of entry.hosts ?? []) {
+      const target = String(h).toLowerCase().replace(/^www\./, '');
+      if (!isSpecificHostPattern(target)) continue;
+      if (bareHost.endsWith(`.${target}`)) {
+        if (target.length > bestLen) {
+          bestLen = target.length;
+          subMatches = [entry];
+        } else if (target.length === bestLen && !subMatches.includes(entry)) {
+          subMatches.push(entry);
+        }
+      }
+    }
+  }
+  return subMatches;
+}
+
+function parseEntryTimestamp(entry) {
+  const raw = entry?.revisionDate || entry?.creationDate;
+  if (!raw) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function sortEntriesByStrategy(entries, pick = 'newest') {
+  const direction = pick === 'oldest' ? 1 : -1;
+  return entries
+    .map((entry, index) => ({ entry, index, ts: parseEntryTimestamp(entry) }))
+    .sort((a, b) => {
+      if (a.ts !== b.ts) return (a.ts - b.ts) * direction;
+      return (a.index - b.index) * direction;
+    })
+    .map((x) => x.entry);
+}
+
+function formatSafeChoices(entries) {
+  return entries.map((e) => {
+    const label = e.idAlias || e.name;
+    return e.username ? `${label} (${e.username})` : label;
+  });
+}
+
+/**
+ * Select a credential entry for rawUrl and optional requestedId.
+ * When multiple accounts exist and id is omitted, selects newest (default) or oldest.
+ */
+export function selectCredentialEntry(entries, rawUrl, requestedId, pick = 'newest') {
+  if (!isAllowedLoginUrl(rawUrl)) {
+    return {
+      ok: false,
+      reason: 'invalid_url',
+      error: `Auto-login is only supported on https:// or localhost URLs (current: ${rawUrl}).`,
+    };
+  }
+
+  const strategy = pick === 'oldest' ? 'oldest' : 'newest';
+  const host = new URL(rawUrl).hostname.toLowerCase();
+  const hostMatches = findMatchingEntries(entries, rawUrl);
+  if (hostMatches.length === 0) {
+    return {
+      ok: false,
+      reason: 'no_credentials',
+      error: `No matching credentials found for "${host}".`,
+    };
+  }
+
+  const trimmedId = typeof requestedId === 'string' ? requestedId.trim() : '';
+  if (!trimmedId) {
+    const sorted = sortEntriesByStrategy(hostMatches, strategy);
+    return { ok: true, entry: sorted[0], candidateCount: hostMatches.length, strategy };
+  }
+
+  const needle = trimmedId.toLowerCase();
+  const directMatches = hostMatches.filter((e) =>
+    [e.idAlias, e.name, e.username]
+      .filter(Boolean)
+      .some((candidate) => String(candidate).toLowerCase() === needle),
+  );
+  if (directMatches.length >= 1) {
+    const sorted = sortEntriesByStrategy(directMatches, strategy);
+    return { ok: true, entry: sorted[0], candidateCount: directMatches.length, strategy };
+  }
+
+  const localPartMatches = hostMatches.filter((e) => {
+    const user = String(e.username || '');
+    const at = user.indexOf('@');
+    return at > 0 && user.slice(0, at).toLowerCase() === needle;
+  });
+  if (localPartMatches.length >= 1) {
+    const sorted = sortEntriesByStrategy(localPartMatches, strategy);
+    return { ok: true, entry: sorted[0], candidateCount: localPartMatches.length, strategy };
+  }
+
+  return {
+    ok: false,
+    reason: 'bad_id',
+    error: `No account matching id "${trimmedId}" for "${host}". Available options: ${formatSafeChoices(hostMatches).join(', ')}`,
+  };
+}
+
+export const selectBitwardenEntry = selectCredentialEntry;
+
+async function detectChallenge(page) {
+  return page.evaluate(() => {
+    const selectors = [
+      'iframe[src*="recaptcha"]',
+      'iframe[src*="hcaptcha"]',
+      'iframe[src*="turnstile"]',
+      '.cf-turnstile',
+      '.g-recaptcha',
+      '.h-captcha',
+    ];
+    return selectors.some((sel) => document.querySelector(sel) !== null);
+  });
+}
+
+async function inspectLoginForm(page) {
+  return page.evaluate(() => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(
+      (el) => isVisible(el) && !el.disabled && !el.readOnly,
+    );
+    if (pwInputs.length > 1) return null;
+
+    const pw = pwInputs[0] || null;
+    if (pw && (pw.getAttribute('autocomplete') || '').toLowerCase() === 'new-password') {
+      return null;
+    }
+
+    const scope = pw?.form || document;
+    const textCandidates = Array.from(
+      scope.querySelectorAll(
+        'input[type="email"], input[type="text"], input:not([type]), input[type="tel"]',
+      ),
+    ).filter((el) => isVisible(el) && !el.disabled && !el.readOnly);
+
+    const scoreCandidate = (el) => {
+      const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      const hint = `${el.name || ''} ${el.id || ''} ${el.placeholder || ''}`.toLowerCase();
+      if (ac === 'username' || ac === 'email') return 100;
+      if (type === 'email') return 90;
+      if (/user|email|login|account|mail|id/.test(hint)) return 80;
+      if (/search|query|q\b/.test(hint)) return -100;
+      return pw ? 10 : 0;
+    };
+
+    let bestUser = null;
+    let bestScore = 0;
+    for (const el of textCandidates) {
+      const score = scoreCandidate(el);
+      if (score > bestScore) {
+        bestScore = score;
+        bestUser = el;
+      }
+    }
+
+    if (!pw && (!bestUser || bestScore < 80)) {
+      return null;
+    }
+
+    const btnScope = bestUser?.form || scope;
+    const buttons = Array.from(
+      btnScope.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])'),
+    ).filter((el) => isVisible(el) && !el.disabled);
+
+    let submitBtn = null;
+    if (buttons.length === 1) {
+      submitBtn = buttons[0];
+    } else if (buttons.length > 1) {
+      submitBtn =
+        buttons.find((b) =>
+          /log\s*in|sign\s*in|submit|continue|next|ログイン|サインイン|次へ|進む|送信/i.test(
+            `${b.innerText || ''} ${b.value || ''}`,
+          ),
+        ) || buttons[0];
+    }
+
+    const token = `mcp-${Math.random().toString(36).slice(2, 10)}`;
+    if (pw) pw.setAttribute('data-mcp-autologin-pw', token);
+    if (bestUser) bestUser.setAttribute('data-mcp-autologin-user', token);
+    if (submitBtn) submitBtn.setAttribute('data-mcp-autologin-submit', token);
+
+    return {
+      mode: pw ? 'password_step' : 'username_step',
+      token,
+      hasUserField: Boolean(bestUser),
+      hasSubmitButton: Boolean(submitBtn),
+    };
+  });
+}
+
+async function submitAndWait(page, triggerLocator, hasSubmitButton, submitLocator) {
+  const target = hasSubmitButton ? submitLocator : triggerLocator;
+  const action = hasSubmitButton ? () => target.click() : () => triggerLocator.press('Enter');
+  await Promise.all([
+    page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {}),
+    action(),
+  ]);
+  await page.waitForLoadState('load', { timeout: 3000 }).catch(() => {});
+  await page.waitForLoadState('networkidle', { timeout: 1500 }).catch(() => {});
+}
+
+/**
+ * Execute 1-step or 2-step login on page using entry, fetching password lazily via resolvePassword if needed.
+ */
+export async function performAutoLogin(page, entry, options = {}) {
+  const { resolvePassword, resolveUsername } = options;
+  const resolvedUsername = entry.username || (resolveUsername ? await resolveUsername(entry) : '');
+  if (await detectChallenge(page)) {
+    return {
+      ok: false,
+      reason: 'challenge',
+      message: `Human verification / CAPTCHA challenge detected on ${page.url()}.`,
+    };
+  }
+
+  let plan = await inspectLoginForm(page);
+  if (!plan) {
+    return {
+      ok: false,
+      reason: 'no_form',
+      message: `No login form detected on ${page.url()}. If a "Sign in with email/password" button is shown, click it first.`,
+    };
+  }
+
+  if (plan.mode === 'username_step') {
+    if (!resolvedUsername) {
+      return {
+        ok: false,
+        reason: 'missing_username',
+        message: `Username-first login form detected on ${page.url()}, but credential item "${entry.name}" has no username.`,
+      };
+    }
+    const userLocator = page.locator(`[data-mcp-autologin-user="${plan.token}"]`);
+    const submitLocator = page.locator(`[data-mcp-autologin-submit="${plan.token}"]`);
+    await userLocator.fill(resolvedUsername);
+    await submitAndWait(page, userLocator, plan.hasSubmitButton, submitLocator);
+
+    await page
+      .locator('input[type="password"]')
+      .first()
+      .waitFor({ state: 'visible', timeout: 4000 })
+      .catch(() => {});
+
+    if (await detectChallenge(page)) {
+      return {
+        ok: false,
+        reason: 'challenge',
+        message: `Human verification / CAPTCHA challenge appeared after username step on ${page.url()}.`,
+      };
+    }
+
+    plan = await inspectLoginForm(page);
+    if (!plan || plan.mode !== 'password_step') {
+      return {
+        ok: false,
+        reason: 'no_password_step',
+        message: `Submitted username step for "${entry.name}", but password input did not appear on ${page.url()}.`,
+      };
+    }
+  }
+
+  const userLocator = page.locator(`[data-mcp-autologin-user="${plan.token}"]`);
+  const pwLocator = page.locator(`[data-mcp-autologin-pw="${plan.token}"]`);
+  const submitLocator = page.locator(`[data-mcp-autologin-submit="${plan.token}"]`);
+
+  if (plan.hasUserField && resolvedUsername) {
+    const existing = await userLocator.inputValue().catch(() => '');
+    if (!existing) {
+      await userLocator.fill(resolvedUsername);
+    }
+  }
+
+  const existingPw = await pwLocator.inputValue().catch(() => '');
+  if (!existingPw) {
+    let password = entry.password || '';
+    if (!password && resolvePassword) {
+      try {
+        password = await resolvePassword(entry);
+      } catch (err) {
+        return {
+          ok: false,
+          reason: err?.code === 'MANUAL_HANDOFF' ? 'manual_handoff' : 'credential_fetch_failed',
+          message: err.message,
+        };
+      }
+    }
+    if (!password) {
+      return {
+        ok: false,
+        reason: 'missing_password',
+        message: `No password available for "${entry.name}" on ${page.url()}.`,
+      };
+    }
+    await pwLocator.fill(password);
+  }
+
+  await submitAndWait(page, pwLocator, plan.hasSubmitButton, submitLocator);
+
+  if (await detectChallenge(page)) {
+    return {
+      ok: false,
+      reason: 'challenge',
+      message: `Credentials submitted for "${entry.name}" (${resolvedUsername || 'no username'}), but a verification/CAPTCHA challenge appeared on ${page.url()}.`,
+    };
+  }
+
+  return {
+    ok: true,
+    reason: 'submitted',
+    message: `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}). Current URL: ${page.url()}`,
+  };
+}

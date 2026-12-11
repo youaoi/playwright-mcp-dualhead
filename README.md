@@ -1,0 +1,256 @@
+# playwright-mcp-dualhead
+
+[English](README.md) | [日本語](README.ja.md)
+
+A smart wrapper around [`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) that runs **headless by default** for speed and stability, and dynamically switches to a **visible browser window (`headed`)** whenever human intervention is needed — for CAPTCHAs, 2FA, passkeys, or manual login — then seamlessly syncs cookies and `localStorage` back to the headless session.
+
+Optionally provides **zero-plaintext, on-demand auto-login** (`browser_auto_login`) backed by **Bitwarden (`bw`)** and **1Password (`op`)**.
+
+---
+
+## Demo
+
+![playwright-mcp-dualhead demo](./assets/demo.gif)
+
+*Real execution: `browser_navigate` → `browser_auto_login` → 2FA gate → `handoff_to_human` opens a visible Chromium window with live cookies and the floating banner → user approves & clicks **Done & Close** → session syncs straight back to headless.* ([Download MP4](./assets/demo.mp4))
+
+---
+
+## Why Dualhead?
+
+Pure headless browser automation breaks as soon as a website presents a passkey prompt, 2FA/OTP check, Turnstile/reCAPTCHA challenge, or complex SSO login. Conversely, running permanently in headed mode clutters your desktop and breaks when screens are locked.
+
+`playwright-mcp-dualhead` solves both:
+- **Headless first**: Runs silently with zero window clutter and auto-updated stable Chrome `User-Agent`.
+- **On-demand Human Handoff (`handoff_to_human`)**: Carries live session cookies & `localStorage` into a visible Chromium window with an inline **"Done & Close"** floating bar and macOS desktop notifications, then syncs the updated session straight back to headless.
+- **On-demand Credential Auto-Login (`browser_auto_login`)**: Stores **no plaintext passwords on disk** (`credentials.json` holds metadata only). Fetches passwords in memory right before filling the form — supporting Bitwarden, 1Password, or optional `secrets.env` overrides.
+
+---
+
+## Architecture Flow
+
+```text
+MCP Client ──▶ playwright-mcp-dualhead (Headless @playwright/mcp)
+                    │
+                    ├──▶ browser_auto_login
+                    │       ├─ Check login form & CAPTCHA first
+                    │       ├─ Resolve password (entry.password → secrets.env → op / bw CLI)
+                    │       ├─ If Bitwarden locked on macOS: native hidden-password dialog
+                    │       └─ On CAPTCHA / missing entry / "Manual Login" ──▶ handoff_to_human
+                    │
+                    └──▶ handoff_to_human
+                            ├─ Check GUI / screen lock state (macOS ioreg / Linux DISPLAY)
+                            ├─ Open visible browser with live cookies & localStorage
+                            ├─ Monitor interaction (5–45s inactivity timeout)
+                            └─ Save updated storageState back to headless & reload page
+```
+
+---
+
+## Features
+
+- **Headless by Default, Headed on Demand (`handoff_to_human`)**
+  - Transfers live headless cookies & `localStorage` into a visible Chromium window.
+  - Checks host GUI availability before opening a window (macOS screen lock via `ioreg`, Linux `DISPLAY`/`WAYLAND_DISPLAY`).
+  - Displays a floating banner with a **Done & Close** button and triggers OS desktop notifications (macOS).
+  - Smart inactivity handling (`waitTimeoutSeconds`: `5–45`, default `20`):
+    - No interaction within timeout → automatically closes window and returns an error.
+    - User activity detected → leaves window open for completion and tells the AI to check back.
+    - Completed & closed within timeout → persists cookies/`localStorage` (`--storage-state` if configured) and reloads the headless page immediately.
+- **Zero-Plaintext On-Demand Auto-Login (`browser_auto_login`)**
+  - Only exposed when `--credentials-file <path>` (or legacy `--bitwarden-file <path>`) is provided.
+  - Syncs **metadata only** (`provider`, `itemId`, `vault`, `secretPrefix`, `idAlias`, `name`, `hosts`, `username`, timestamps) to `credentials.json`. No passwords are written to `credentials.json` or `secrets.env`.
+  - Supports **Bitwarden** and **1Password** side by side in a single merged index file (`sync-bitwarden`, `sync-1password`).
+  - Checks for CAPTCHAs and inspects 1-step / 2-step login forms **before** fetching a password (so 1Password Touch ID / Bitwarden unlock isn't triggered unnecessarily).
+  - Supports multi-account selection by `id` (`MCP_KEY` alias, item name, full email/username, or email local-part) or `--pick newest|oldest` (default: `newest`).
+- **Native macOS Bitwarden Session Unlock**
+  - **On MCP startup**: Non-blocking background check prompts via a native macOS hidden-password dialog (`osascript`) if Bitwarden entries exist without an active session (disable with `--no-startup-unlock`).
+  - **During `browser_auto_login`**: Automatically prompts to unlock if a session expired or was locked, or lets you click **Manual Login** to jump straight to `handoff_to_human`.
+  - **Keychain-only session persistence**: Stores only the temporary `BW_SESSION` token in macOS Keychain (`playwright-mcp-dualhead-bw-session`) — never the master password.
+- **Optional `secrets.env` Override & Redaction**
+  - If you explicitly save `<SECRET_PREFIX>_PASS` (or `<HOST>_PASS` / `<SECRET_PREFIX>_PASSWORD`) in `--secrets <secrets.env>`, `browser_auto_login` prioritizes it before calling `op`/`bw` and hot-reloads file changes via `mtime`.
+- **Auto-Updated Stable Chrome User-Agent**
+  - Queries Chrome version metadata on startup and sets a matching User-Agent (with offline fallback and `--no-auto-ua`).
+
+---
+
+## Requirements
+
+- **Node.js** `>= 20`
+- Optional for `browser_auto_login`:
+  - **Bitwarden**: [Bitwarden CLI (`bw`)](https://bitwarden.com/help/cli/)
+  - **1Password**: [1Password CLI (`op`)](https://developer.1password.com/docs/cli/) with Desktop App Touch ID integration or a Service Account token
+
+---
+
+## Installation & Quick Start
+
+### 1. Basic Usage (Core Dualhead Mode)
+
+Add to any MCP client (`Claude Desktop`, `Cursor`, `T3 Code`, etc.):
+
+```json
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "playwright-mcp-dualhead",
+        "--storage-state",
+        "/path/to/storage.json"
+      ]
+    }
+  }
+}
+```
+
+Or install locally/globally:
+
+```bash
+npm install -g playwright-mcp-dualhead
+```
+
+### 2. Optional 1Password Integration (Zero Passwords on Disk)
+
+Create a dedicated vault (recommended default name: `For Playwright MCP`) and sync metadata only:
+
+```bash
+npx playwright-mcp-dualhead sync-1password --vault "For Playwright MCP"
+```
+
+- Uses `op item get - --format json` **without `--reveal`**, so passwords are never retrieved during sync.
+- At login time, `browser_auto_login` runs `op item get <id> --format json --reveal` in memory using macOS 1Password Touch ID integration, `OP_SERVICE_ACCOUNT_TOKEN`, or a token saved in macOS Keychain (`set-1password-token`).
+
+### 3. Optional Bitwarden Integration (Zero Passwords on Disk)
+
+Create a dedicated folder (recommended default name: `For Playwright MCP`), log in, and sync:
+
+```bash
+bw login
+npx playwright-mcp-dualhead sync-bitwarden --folder "For Playwright MCP"
+```
+
+- Stores only the temporary `BW_SESSION` key in macOS Keychain (never your master password).
+- Use `unlock-bitwarden` / `lock-bitwarden` anytime to manage the Keychain session.
+- Both 1Password and Bitwarden entries merge cleanly into `~/.config/playwright-mcp-dualhead/credentials.json` unless `--no-merge` is passed.
+
+### 4. Start Server with Auto-Login Enabled
+
+```bash
+npx playwright-mcp-dualhead \
+  --storage-state ~/.config/playwright-mcp-dualhead/storage.json \
+  --credentials-file ~/.config/playwright-mcp-dualhead/credentials.json \
+  --secrets ~/.config/playwright-mcp-dualhead/secrets.env
+```
+
+### 5. Seed Login Cookies Interactively (`save-storage`)
+
+```bash
+npx playwright-mcp-dualhead save-storage https://example.com \
+  --storage-state ~/.config/playwright-mcp-dualhead/storage.json
+```
+
+### 6. Remote Streamable HTTP (via `supergateway`)
+
+```bash
+npx -y supergateway \
+  --stdio "npx -y playwright-mcp-dualhead --storage-state ~/.config/playwright-mcp-dualhead/storage.json --credentials-file ~/.config/playwright-mcp-dualhead/credentials.json" \
+  --outputTransport streamableHttp \
+  --stateful \
+  --port 8789 \
+  --apiKey "your-secret-token"
+```
+
+---
+
+## CLI Reference
+
+### Subcommands
+
+| Command | Description |
+| --- | --- |
+| `serve` *(default)* | Start the MCP stdio server |
+| `sync-1password` | Sync password-free Login metadata from 1Password (`--vault <name>` or `--all-vaults`, `--json-out <path>`, `--no-merge`) |
+| `sync-bitwarden` | Sync password-free Login metadata from Bitwarden (`--folder <name>`, `--json-out <path>`, `--no-merge`, `--no-keychain`, `--write-secrets-env --out <path>`) |
+| `unlock-bitwarden` | Unlock Bitwarden interactively and store temporary `BW_SESSION` in macOS Keychain |
+| `lock-bitwarden` | Lock Bitwarden CLI and remove `BW_SESSION` from macOS Keychain |
+| `set-1password-token` | Store `OP_SERVICE_ACCOUNT_TOKEN` in macOS Keychain |
+| `clear-1password-token` | Remove `OP_SERVICE_ACCOUNT_TOKEN` from macOS Keychain |
+| `save-storage <url>` | Open interactive browser (`playwright codegen`) to pre-save cookies & `localStorage` |
+
+### Server Options
+
+| Option | Description |
+| --- | --- |
+| `--storage-state <path>` | Load/save browser cookies & `localStorage` (`chmod 600`) |
+| `--credentials-file <path>` | Enable `browser_auto_login` using password-free credential index JSON |
+| `--bitwarden-file <path>` | Legacy alias for `--credentials-file` |
+| `--secrets <path>` | Optional dotenv secrets file (`secrets.env`) for `@playwright/mcp` redaction and local password overrides |
+| `--output-dir <path>` | Directory for snapshots and console logs |
+| `--user-agent <ua>` | Explicit browser `User-Agent` string |
+| `--no-auto-ua` | Disable automatic latest stable Chrome `User-Agent` lookup |
+| `--pick <newest\|oldest>` | Default tie-breaker when multiple accounts match a host and `id` is omitted (default: `newest`) |
+| `--wait-timeout <sec>` | Inactivity timeout in seconds for human handoff (`5–45`, default: `20`) |
+| `--lang <en\|ja>` | Dialog, overlay, and notification language (auto-detected from `LANG` by default) |
+| `--no-notify` | Disable OS desktop notifications |
+| `--no-startup-unlock` | Disable automatic Bitwarden unlock dialog on MCP startup |
+
+---
+
+## Environment Variables
+
+| Variable | Purpose |
+| --- | --- |
+| `PLAYWRIGHT_STORAGE_STATE` | Default `--storage-state` path |
+| `PLAYWRIGHT_CREDENTIALS_FILE` | Default `--credentials-file` path (fallback: `PLAYWRIGHT_BITWARDEN_FILE`) |
+| `PLAYWRIGHT_SECRETS_FILE` | Default `--secrets` path (fallback: `PLAYWRIGHT_MCP_SECRETS_FILE`) |
+| `PLAYWRIGHT_OUTPUT_DIR` | Default `--output-dir` path |
+| `PLAYWRIGHT_AUTOLOGIN_DEFAULT_PICK` | Default `--pick` (`newest` or `oldest`) |
+| `PLAYWRIGHT_HANDOFF_WAIT_SECONDS` | Default `--wait-timeout` |
+| `PLAYWRIGHT_DUALHEAD_LANG` | UI/notification language (`en` or `ja`) |
+| `PLAYWRIGHT_NO_STARTUP_UNLOCK` | Set to `1` to disable startup Bitwarden unlock prompt |
+| `BITWARDEN_FOLDER_NAME` / `BW_BIN` / `BW_SESSION` | Bitwarden folder scope, binary override, and session token |
+| `ONEPASSWORD_VAULT` / `OP_BIN` / `OP_SERVICE_ACCOUNT_TOKEN` | 1Password vault scope, binary override, and Service Account token |
+
+---
+
+## MCP Tools Added
+
+All standard `@playwright/mcp` tools are exposed transparently, plus:
+
+1. **`handoff_to_human`**
+   - Opens a visible browser window with live cookies & `localStorage` from the active headless tab.
+   - Parameters: `reason?`, `url?`, `waitTimeoutSeconds?` (`5–45`).
+2. **`browser_auto_login`** *(only exposed when `--credentials-file` / `--bitwarden-file` is set)*
+   - Matches credentials by hostname (`https://` and `localhost`/`127.0.0.1` only), resolves password in memory, submits 1-step or 2-step login forms, and falls back to `handoff_to_human` on missing credentials, CAPTCHA/verification challenges, or manual choice.
+   - Parameters: `id?`, `pick?` (`newest` | `oldest`), `waitTimeoutSeconds?` (`5–45`).
+   - Tip: Add a custom field named `MCP_KEY` to a Bitwarden or 1Password item to assign a short explicit alias (e.g. `id: "work"`).
+
+---
+
+## Programmatic Usage
+
+```js
+import { startMcpServer } from 'playwright-mcp-dualhead';
+
+await startMcpServer({
+  storageStatePath: '/path/to/storage.json',
+  credentialsPath: '/path/to/credentials.json',
+  lang: 'en',
+  notify: true,
+});
+```
+
+---
+
+## Security Notes
+
+- **Scope isolation**: Keep AI-accessible logins inside a dedicated Bitwarden folder or 1Password vault (e.g., `For Playwright MCP`).
+- **No plaintext passwords on disk**: Default `sync-1password` / `sync-bitwarden` saves only host/username/itemId metadata (`chmod 600` inside `chmod 700` directory).
+- **Local macOS dialogs only**: Master password prompts via `osascript` pass the password strictly through environment memory to `bw unlock --raw` — never through chat logs, MCP payloads, or CLI arguments.
+- **Remote exposure**: Always front remote `supergateway` endpoints with strong Bearer authentication or Zero Trust access controls.
+
+## License
+
+MIT

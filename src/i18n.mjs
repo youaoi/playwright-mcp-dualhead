@@ -1,0 +1,65 @@
+const MESSAGES = {
+  en: {
+    bannerPending: (reason) =>
+      `${reason} — Click "Done & Close" or close this window when finished`,
+    bannerDone: 'Action completed! You can close this window and return to chat.',
+    buttonLabel: 'Done & Close',
+    buttonSaving: 'Saving...',
+    notifyNeedAction: (reason) => `Human action required (${reason}). Please complete it in the browser window.`,
+    notifyDone: 'Action completed. Close the browser window to return to chat.',
+    defaultHandoffReason: 'Manual action required',
+    defaultLoginReason: 'Manual login',
+    defaultChallengeReason: 'Verification challenge',
+    defaultBwManualReason: 'Bitwarden locked (manual login chosen)',
+    bwUnlockTitle: 'Bitwarden Unlock Required',
+    bwUnlockPrompt: (itemName) =>
+      `Bitwarden session is locked or expired.\nEnter your master password to log in with "${itemName}" (only the temporary session key is saved in macOS Keychain):`,
+    bwStartupUnlockPrompt:
+      'Bitwarden integration is enabled, but no active Bitwarden session was found.\nEnter your master password to unlock now (only the temporary session key is saved in macOS Keychain):',
+    bwUnlockCancel: 'Cancel',
+    bwUnlockLater: 'Later',
+    bwUnlockManual: 'Manual Login',
+    bwUnlockConfirm: 'Unlock',
+    bwUnlockNotify: (itemName) =>
+      `Bitwarden unlock required for "${itemName}". Enter master password in the dialog.`,
+    bwStartupUnlockNotify:
+      'MCP started with Bitwarden integration locked. Enter your master password in the dialog to unlock.',
+  },
+  ja: {
+    bannerPending: (reason) =>
+      `${reason} — 完了したら「完了して閉じる」を押すかウィンドウを閉じてください`,
+    bannerDone: '操作完了を検知しました！このウィンドウを閉じてチャットへ戻ってください',
+    buttonLabel: '完了して閉じる',
+    buttonSaving: '保存中...',
+    notifyNeedAction: (reason) => `人の操作が必要です（${reason}）。開いたブラウザで対応してください。`,
+    notifyDone: '操作完了を検知しました。ブラウザウィンドウを閉じてチャットへ戻ってください。',
+    defaultHandoffReason: '手動操作・認証の対応',
+    defaultLoginReason: '手動ログイン',
+    defaultChallengeReason: '認証チャレンジの対応',
+    defaultBwManualReason: 'Bitwarden 未解錠のため手動ログイン',
+    bwUnlockTitle: 'Bitwarden のアンロックが必要です',
+    bwUnlockPrompt: (itemName) =>
+      `Bitwarden のセッションがロックされているか期限切れです。\n「${itemName}」でログインするためマスターパスワードを入力してください（一時セッションキーのみ Keychain に保存します）:`,
+    bwStartupUnlockPrompt:
+      'Bitwarden 連携が有効ですが、有効なセッションが見つかりません。\n今すぐアンロックする場合はマスターパスワードを入力してください（一時セッションキーのみ Keychain に保存します）:',
+    bwUnlockCancel: 'キャンセル',
+    bwUnlockLater: '後で',
+    bwUnlockManual: '手動ログイン',
+    bwUnlockConfirm: 'アンロック',
+    bwUnlockNotify: (itemName) =>
+      `「${itemName}」の自動ログインのため Bitwarden のマスターパスワード入力が必要です。`,
+    bwStartupUnlockNotify:
+      'Bitwarden 連携がロック状態で MCP が起動しました。ダイアログからアンロックできます。',
+  },
+};
+
+export function resolveLang(explicitLang) {
+  const raw = (explicitLang || process.env.PLAYWRIGHT_DUALHEAD_LANG || '').trim().toLowerCase();
+  if (raw === 'ja' || raw === 'en') return raw;
+  const locale = (process.env.LC_ALL || process.env.LANG || '').toLowerCase();
+  return locale.startsWith('ja') ? 'ja' : 'en';
+}
+
+export function getMessages(lang) {
+  return MESSAGES[lang === 'ja' ? 'ja' : 'en'];
+}

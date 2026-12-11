@@ -1,0 +1,52 @@
+{
+  "name": "playwright-mcp-dualhead",
+  "version": "0.2.0",
+  "description": "Playwright MCP wrapper that runs headless by default and dynamically switches to a visible browser window for human handoff, with optional on-demand Bitwarden & 1Password auto-login.",
+  "type": "module",
+  "bin": {
+    "playwright-mcp-dualhead": "./bin/cli.mjs"
+  },
+  "exports": {
+    ".": "./src/server.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "README.ja.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node ./bin/cli.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "playwright",
+    "playwright-mcp",
+    "headless",
+    "headed",
+    "human-in-the-loop",
+    "handoff",
+    "bitwarden",
+    "1password"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/youaoi/playwright-mcp-dualhead.git"
+  },
+  "homepage": "https://github.com/youaoi/playwright-mcp-dualhead#readme",
+  "bugs": {
+    "url": "https://github.com/youaoi/playwright-mcp-dualhead/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "@playwright/mcp": "^0.0.86",
+    "dotenv": "^16.4.7"
+  }
+}
