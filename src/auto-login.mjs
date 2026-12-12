@@ -1,3 +1,4 @@
+import { rememberPassword } from './redact.mjs';
 import fs from 'node:fs';
 
 const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
@@ -388,6 +389,7 @@ export async function performAutoLogin(page, entry, options = {}) {
         message: `No password available for "${entry.name}" on ${page.url()}.`,
       };
     }
+    rememberPassword(password);
     await pwLocator.fill(password);
   }
 

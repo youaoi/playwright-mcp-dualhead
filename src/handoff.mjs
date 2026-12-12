@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { isAllowedLoginUrl } from './auto-login.mjs';
 import { CapturedCredentialStore } from './credential-capture.mjs';
+import { watchPassword } from './redact.mjs';
 import { getMessages } from './i18n.mjs';
 
 const require = createRequire(import.meta.url);
@@ -183,7 +184,31 @@ export function isLikelyLoginPath(rawUrl) {
   }
 }
 
-function buildOverlayInitScript() {
+/**
+ * True once the page has moved past the login screen. Saving is only offered
+ * then, so a password that was never accepted is not stored.
+ */
+export async function isLoginComplete(page) {
+  const url = page?.url();
+  if (!url || url === 'about:blank') return false;
+  // Path only: apps served from hosts such as sso.* or auth.* stay usable, and a
+  // login form there is still caught by the password-field check below.
+  if (isLikelyLoginPath(new URL(new URL(url).pathname, 'https://path.invalid').href)) return false;
+  const result = await page
+    .evaluate(
+      () =>
+        document.readyState !== 'loading' &&
+        !Array.from(document.querySelectorAll('input')).some((el) => {
+          if (el.type !== 'password' && !el.__mcpWasPassword) return false;
+          const rect = el.getBoundingClientRect();
+          return el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && rect.width > 0;
+        }),
+    )
+    .catch(() => false);
+  return result === true;
+}
+
+export function buildOverlayInitScript() {
   return ({ initialMsg, buttonLabel, buttonSaving, saveBwCreateBtn, saveBwOverwriteBtn, saveBwSavingBtn }) => {
     const HOST_ID = '__mcp_dualhead_banner__';
     let currentStatus = 'pending';
@@ -211,11 +236,16 @@ function buildOverlayInitScript() {
       return otpRe.test(metaOf(el));
     };
 
+    // Remember password inputs so a "show password" toggle (type=text) is still read.
+    const markPasswordInputs = () => {
+      for (const el of document.querySelectorAll('input[type="password"]')) el.__mcpWasPassword = true;
+    };
+
     const reportCapturedInputs = () => {
       if (typeof window.__mcpReportCapturedCredential !== 'function') return;
       try {
-        const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(
-          (el) => isVisibleInput(el) && !isOtpInput(el),
+        const pwInputs = Array.from(document.querySelectorAll('input')).filter(
+          (el) => (el.type === 'password' || el.__mcpWasPassword) && isVisibleInput(el) && !isOtpInput(el),
         );
         const filledPw = pwInputs.find((el) => el.value && el.value.length > 0) || null;
         const scope = filledPw?.form || pwInputs[0]?.form || document;
@@ -229,7 +259,7 @@ function buildOverlayInitScript() {
         const candidates = [];
         for (const sel of userSelectors) {
           for (const el of scope.querySelectorAll(sel)) {
-            if (!candidates.includes(el) && isVisibleInput(el) && !isOtpInput(el) && el.value && el.value.trim()) {
+            if (!candidates.includes(el) && !el.__mcpWasPassword && isVisibleInput(el) && !isOtpInput(el) && el.value && el.value.trim()) {
               candidates.push(el);
             }
           }
@@ -245,7 +275,7 @@ function buildOverlayInitScript() {
         const username = pickedUser ? pickedUser.value.trim() : '';
         const password = filledPw ? filledPw.value : '';
         if (!username && !password) return;
-        const key = `${window.location.href}\0${username}\0${password.length}`;
+        const key = `${window.location.href}\0${username}\0${password}`;
         if (key === lastReportedKey) return;
         lastReportedKey = key;
         void window
@@ -262,6 +292,7 @@ function buildOverlayInitScript() {
     };
 
     const reportActivity = (e) => {
+      markPasswordInputs();
       if (e && e.isTrusted && !activityReported) {
         activityReported = true;
         if (typeof window.__mcpReportUserActivity === 'function') {
@@ -461,6 +492,7 @@ export async function openHandoffWindow({
   let userInteracted = false;
   const activityListeners = new Set();
   const capturedStore = new CapturedCredentialStore();
+  const releasePassword = watchPassword(() => capturedStore.peekRaw()?.password);
   const canSaveToBitwarden = Boolean(credentialSave?.enabled && typeof credentialSave?.saveFn === 'function');
 
   const buildOfferForUi = () => {
@@ -477,7 +509,7 @@ export async function openHandoffWindow({
 
   const pushOfferToPage = async (targetPage) => {
     if (!canSaveToBitwarden || !targetPage || finishing) return;
-    const offer = buildOfferForUi();
+    const offer = (await isLoginComplete(targetPage)) ? buildOfferForUi() : { visible: false };
     await targetPage.evaluate((o) => window.__mcpSetSaveOffer?.(o), offer).catch(() => {});
   };
 
@@ -549,6 +581,7 @@ export async function openHandoffWindow({
         }
       }
     }
+    releasePassword();
     capturedStore.clear();
     activeSession = null;
     notifyWaiters({ status: statusOverride || (save ? 'completed' : 'timeout'), url, bitwardenSave });
@@ -661,6 +694,7 @@ export async function openHandoffWindow({
       finishing = true;
       clearInterval(pollTimer);
       clearTimeout(timeoutTimer);
+      releasePassword();
       capturedStore.clear();
       activeSession = null;
       void persistAndSync().finally(() => {
@@ -671,6 +705,8 @@ export async function openHandoffWindow({
 
   const pollTimer = setInterval(() => {
     void captureState();
+    // Single-page apps can finish logging in without a load event.
+    void pushOfferToPage(page);
   }, 2000);
 
   const timeoutTimer = setTimeout(() => {

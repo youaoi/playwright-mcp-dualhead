@@ -258,7 +258,8 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 
 - **権限スコープの分離**: AI に使わせる認証情報は専用の Bitwarden フォルダ／1Password Vault（例: `For Playwright MCP`）に限定することを推奨します。
 - **ディスク上の平文パスワードゼロ**: `sync-1password` / `sync-bitwarden` / `sync_credentials` ではホスト名・ユーザー名・ID のみを `chmod 600`（ディレクトリ `0700`）で保存し、パスワードを書き出しません。
-- **メモリ限定保持 & `stdin` パイプ渡し**: macOS 解錠ダイアログや手動ログイン捕捉で扱うパスワードはメモリ上のみで処理し、`bw` CLI へも環境変数または `stdin` パイプ経由で渡します（チャット・MCP レスポンス・ログ・コマンド引数・ディスクに一切残しません）。
+- **メモリ限定保持 & `stdin` パイプ渡し**: macOS 解錠ダイアログや手動ログイン捕捉で扱うパスワードはメモリ上のみで処理し、`bw` CLI へも環境変数または `stdin` パイプ経由で渡します（チャット・ログ・コマンド引数・ディスクには残しません）。
+- **ツール応答の伏せ字化**: パスワード欄の値と、自動入力・保存したパスワードは、MCP のツール応答で `<secret>password</secret>` に置き換えます。任意の JavaScript を実行するツール（`browser_evaluate` / `browser_run_code_unsafe`）は値を加工して読み出せるため、信頼できるクライアントだけを接続してください。
 - **外部公開時の多層保護**: Streamable HTTP モード（`--http-port`）には強力な `--api-key` / `--api-key-file` Bearer 認証を設定し、リモート Handoff は `Tailscale Serve`（Tailnet 限定）＋ 24 バイト乱数ワンタイム URL ＋ 単一端末占有（WS `4001`）＋ 秘密 ntfy トピック等の多層防御で運用してください。
 
 ---

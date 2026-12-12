@@ -36,6 +36,7 @@ import {
   persistContextStorageState,
 } from './handoff.mjs';
 import { getMessages } from './i18n.mjs';
+import { redactText, redactToolResult } from './redact.mjs';
 import {
   getRemoteHandoffState,
   startRemoteHandoff,
@@ -660,7 +661,7 @@ async function createDualheadRuntime(options = {}) {
       return { tools };
     });
 
-    frontendServer.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const handleToolCall = async (request) => {
       const { name, arguments: args = {} } = request.params;
       console.error(`[playwright-mcp-dualhead] Tool call: ${name}`);
 
@@ -885,6 +886,16 @@ async function createDualheadRuntime(options = {}) {
         ensureTracker().selectIndex(args.index);
       }
       return client.callTool({ name, arguments: args });
+    };
+
+    frontendServer.setRequestHandler(CallToolRequestSchema, async (request) => {
+      try {
+        const result = await handleToolCall(request);
+        return await redactToolResult(result, ensureTracker().getActivePage()?.context());
+      } catch (err) {
+        if (err?.message) err.message = redactText(err.message);
+        throw err;
+      }
     });
 
     return frontendServer;

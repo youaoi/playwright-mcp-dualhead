@@ -160,8 +160,9 @@ export async function readLoginInputsFromPage(page) {
         return otpRe.test(metaOf(el));
       };
 
-      const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(
-        (el) => isVisible(el) && !isOtp(el),
+      for (const el of document.querySelectorAll('input[type="password"]')) el.__mcpWasPassword = true;
+      const pwInputs = Array.from(document.querySelectorAll('input')).filter(
+        (el) => (el.type === 'password' || el.__mcpWasPassword) && isVisible(el) && !isOtp(el),
       );
       const filledPw = pwInputs.find((el) => el.value && el.value.length > 0) || null;
 
@@ -176,7 +177,7 @@ export async function readLoginInputsFromPage(page) {
       const candidates = [];
       for (const sel of userSelectors) {
         for (const el of scope.querySelectorAll(sel)) {
-          if (!candidates.includes(el) && isVisible(el) && !isOtp(el) && el.value && el.value.trim()) {
+          if (!candidates.includes(el) && !el.__mcpWasPassword && isVisible(el) && !isOtp(el) && el.value && el.value.trim()) {
             candidates.push(el);
           }
         }

@@ -272,7 +272,8 @@ await startMcpServer({
 
 - **Scope isolation**: Keep AI-accessible logins inside a dedicated Bitwarden folder or 1Password vault (e.g., `For Playwright MCP`).
 - **No plaintext passwords on disk**: `sync-1password`, `sync-bitwarden`, and `sync_credentials` save only host/username/itemId metadata (`chmod 600` inside `chmod 700` directory).
-- **In-memory handling & `stdin` piping**: Passwords handled by macOS unlock dialogs or manual-login capture live strictly in memory and are passed to `bw` via environment variable or `stdin` pipe — never through chat logs, MCP payloads, disk files, or CLI arguments.
+- **In-memory handling & `stdin` piping**: Passwords handled by macOS unlock dialogs or manual-login capture live strictly in memory and are passed to `bw` via environment variable or `stdin` pipe — never through chat logs, disk files, or CLI arguments.
+- **Redacted tool results**: password field values and auto-filled/saved passwords are replaced with `<secret>password</secret>` in MCP tool results. Tools that run arbitrary JavaScript (`browser_evaluate`, `browser_run_code_unsafe`) can still read a value and transform it, so only connect clients you trust.
 - **Layered remote protection**: Always protect `--http-port` endpoints with strong Bearer keys (`--api-key-file` / `--api-key`) or Zero Trust, and combine `Tailscale Serve` (tailnet-only HTTPS) + 24-byte random one-time URLs + single-client WS lock (`4001`) + secret `ntfy` topics for remote handoff.
 
 ---

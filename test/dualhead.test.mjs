@@ -15,7 +15,9 @@ import {
   selectCredentialEntry,
 } from '../src/auto-login.mjs';
 import {
+  buildOverlayInitScript,
   captureLiveState,
+  isLoginComplete,
   clampWaitTimeoutSeconds,
   isLikelyLoginPath,
   mergeStorageStates,
@@ -29,6 +31,7 @@ import {
   scaleNormalizedPoint,
   startRemoteHandoff,
 } from '../src/remote-handoff.mjs';
+import { redactText, redactToolResult, watchPassword } from '../src/redact.mjs';
 import {
   encodeRfc2047Header,
   extractTryCloudflareUrl,
@@ -39,6 +42,7 @@ import { buildOnePasswordIndexEntries } from '../src/providers/1password.mjs';
 import {
   CapturedCredentialStore,
   classifyBitwardenSaveTarget,
+  readLoginInputsFromPage,
   deriveItemName,
   isLikelyOtpInputMeta,
 } from '../src/credential-capture.mjs';
@@ -1128,13 +1132,15 @@ test('startRemoteHandoff emits overwrite saveOffer and saves to Bitwarden on fin
     async detach() {},
   };
 
+  let currentUrl = 'https://example.com/login';
   const fakePage = {
-    url: () => 'https://example.com/login',
+    url: () => currentUrl,
     viewportSize: () => ({ width: 390, height: 600 }),
     context: () => ({ newCDPSession: async () => fakeCdp }),
     on() {},
     off() {},
-    async evaluate() {
+    async evaluate(fn) {
+      if (String(fn).includes('readyState')) return true;
       return {
         url: 'https://example.com/login',
         title: 'Example - Login',
@@ -1182,6 +1188,13 @@ test('startRemoteHandoff emits overwrite saveOffer and saves to Bitwarden on fin
     const parsed = new URL(handle.shareUrl);
     const ws = await connectWsClient(Number(parsed.port), `/ws/${handle.token}`);
     ws.sendJson({ type: 'insertText', text: 'updated-pw-999' });
+
+    const hiddenFrame = await ws.waitForFrame((f) => {
+      if (f.opcode !== 0x1) return false;
+      return JSON.parse(f.payload.toString('utf8')).type === 'saveOffer';
+    }, 3000);
+    assert.equal(JSON.parse(hiddenFrame.payload.toString('utf8')).visible, false);
+    currentUrl = 'https://example.com/dashboard';
 
     const offerFrame = await ws.waitForFrame((f) => {
       if (f.opcode !== 0x1) return false;
@@ -1255,6 +1268,104 @@ test('captureLiveState never opens temporary pages while context.storageState do
 
     await context.storageState();
     assert.equal(openedPages, 1);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('capture reads the password field, even after a show-password toggle', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext();
+    await context.route('**/*', (route) =>
+      route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: '<form><input type="email"><input type="password" id="pw"></form>',
+      }),
+    );
+    await context.addInitScript(buildOverlayInitScript(), { initialMsg: 'x', buttonLabel: 'x' });
+    const reports = [];
+    await context.exposeBinding('__mcpReportCapturedCredential', (_source, payload) => reports.push(payload));
+    const page = await context.newPage();
+    await page.goto('https://site.example/login');
+    await page.locator('input[type="email"]').pressSequentially('alice@example.com');
+    await page.locator('#pw').pressSequentially('first-pw');
+    await page.locator('#pw').fill('other-pw'); // same length as before
+    await page.waitForTimeout(100);
+    assert.equal(reports.at(-1).password, 'other-pw');
+
+    await page.evaluate(() => {
+      document.getElementById('pw').type = 'text';
+    });
+    await page.locator('#pw').fill('shown-password');
+    await page.waitForTimeout(100);
+    assert.equal(reports.at(-1).username, 'alice@example.com');
+    assert.equal(reports.at(-1).password, 'shown-password');
+    assert.equal((await readLoginInputsFromPage(page)).password, 'shown-password');
+    assert.equal(await isLoginComplete(page), false);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('isLoginComplete is true only away from the login screen', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext();
+    await context.route('**/*', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: route.request().url().includes('form') ? '<input type="password">' : '<p>ok</p>',
+      }),
+    );
+    const page = await context.newPage();
+    for (const [url, expected] of [
+      ['https://site.example/login', false],
+      ['https://site.example/form', false],
+      ['https://site.example/mypage', true],
+      ['https://sso.auth.example/mypage', true],
+    ]) {
+      await page.goto(url);
+      assert.equal(await isLoginComplete(page), expected, url);
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test('tool results never carry password field values', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.setContent('<input type="password">');
+    await page.locator('input').fill('p@ss "word"');
+    const result = await redactToolResult(
+      {
+        content: [
+          { type: 'text', text: 'textbox: p@ss "word" / "p@ss \\"word\\"" / v=p%40ss%20%22word%22 / p%40ss+%22word%22' },
+        ],
+      },
+      context,
+    );
+    assert.doesNotMatch(result.content[0].text, /p(@|%40)ss/);
+    assert.match(result.content[0].text, /<secret>password<\/secret>/);
+    assert.equal(redactText('nothing here', new Set()), 'nothing here');
+
+    await page.setContent('<div id="host"></div>');
+    await page.evaluate(() => {
+      const root = document.getElementById('host').attachShadow({ mode: 'open' });
+      root.innerHTML = '<input type="password" value="shadow-secret">';
+    });
+    const shadow = await redactToolResult({ content: [{ type: 'text', text: 'shadow-secret' }] }, context);
+    assert.equal(shadow.content[0].text, '<secret>password</secret>');
+
+    let typed = 'typed-during-handoff';
+    const release = watchPassword(() => typed);
+    assert.equal(redactText('body=typed-during-handoff'), 'body=<secret>password</secret>');
+    release();
+    typed = undefined;
+    assert.equal(redactText('body=typed-during-handoff'), 'body=<secret>password</secret>');
   } finally {
     await browser.close();
   }

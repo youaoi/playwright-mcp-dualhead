@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { CapturedCredentialStore, readLoginInputsFromPage } from './credential-capture.mjs';
-import { isLikelyLoginPath } from './handoff.mjs';
+import { isLikelyLoginPath, isLoginComplete } from './handoff.mjs';
+import { watchPassword } from './redact.mjs';
 import { getMessages } from './i18n.mjs';
 import { openPublicTunnel, sendWebhookNotification } from './remote-tunnel.mjs';
 
@@ -599,6 +600,7 @@ export async function startRemoteHandoff({
   let lastFrameViewport = null;
   const waiters = new Set();
   const capturedStore = new CapturedCredentialStore();
+  const releasePassword = watchPassword(() => capturedStore.peekRaw()?.password);
   const canSaveToBitwarden = Boolean(credentialSave?.enabled && typeof credentialSave?.saveFn === 'function');
 
   const waitBrief = (ms = 40) => new Promise((r) => setTimeout(r, ms));
@@ -619,8 +621,14 @@ export async function startRemoteHandoff({
     if (!canSaveToBitwarden || finished) return;
     const inputs = await readLoginInputsFromPage(page);
     if (inputs && capturedStore.record(inputs)) {
-      sendToClient({ type: 'saveOffer', ...buildOfferForUi() });
+      await pushSaveOffer();
     }
+  };
+
+  const pushSaveOffer = async () => {
+    if (finished || !capturedStore.hasCredential()) return;
+    const offer = (await isLoginComplete(page)) ? buildOfferForUi() : { visible: false };
+    sendToClient({ type: 'saveOffer', ...offer });
   };
 
   const inspectFocusedElement = async () =>
@@ -769,10 +777,12 @@ export async function startRemoteHandoff({
 
   const onPageLoad = () => {
     void checkCompletion();
+    void pushSaveOffer();
     void pushFreshFrame();
   };
 
   const onFrameNav = () => {
+    void pushSaveOffer();
     sendToClient({ type: 'meta', url: page.url() });
   };
 
@@ -797,6 +807,7 @@ export async function startRemoteHandoff({
     if (finished) return;
     finished = true;
     clearTimeout(ttlTimer);
+    clearInterval(offerTimer);
     page.off('load', onPageLoad);
     page.off('framenavigated', onFrameNav);
     if (activeRemoteSession?.token === token) {
@@ -852,6 +863,7 @@ export async function startRemoteHandoff({
         message: msg.remoteExpiredBody,
       });
     }
+    releasePassword();
     capturedStore.clear();
 
     if (cdp) {
@@ -933,9 +945,7 @@ export async function startRemoteHandoff({
     }
 
     sendToClient({ type: 'meta', url: page.url(), done: completionSent, message: completionSent ? msg.bannerDone : undefined });
-    if (capturedStore.hasCredential()) {
-      sendToClient({ type: 'saveOffer', ...buildOfferForUi() });
-    }
+    void pushSaveOffer();
     if (lastFrameData) {
       sendToClient({ type: 'frame', data: lastFrameData });
     } else if (cdp) {
@@ -1163,6 +1173,9 @@ export async function startRemoteHandoff({
 
   page.on('load', onPageLoad);
   page.on('framenavigated', onFrameNav);
+  const offerTimer = setInterval(() => {
+    void pushSaveOffer();
+  }, 1500);
 
   const shareUrl = `${baseUrl}/s/${token}`;
   const expiresAt = Date.now() + effectiveTtl * 1000;
