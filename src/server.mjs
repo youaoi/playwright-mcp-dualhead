@@ -43,14 +43,14 @@ const { ensureTracker } = require('./tab-tracker.cjs');
 const HANDOFF_TOOL = {
   name: 'handoff_to_human',
   description:
-    'Hand off browser control to the human user, either via a visible local GUI browser window (carrying over session cookies/localStorage) or via a one-time remote CDP Screencast URL for mobile / other machines. Use whenever human intervention is needed (CAPTCHA, 2FA, passkey, manual login, approval dialog). In auto mode when remote handoff is configured, starts local GUI (if unlocked) and remote URL simultaneously on a first-touch-wins basis.',
+    'Hand off the live browser session to the human user whenever manual intervention is required (login without saved credentials, 2FA/OTP, CAPTCHA, passkey, approval dialog). Depending on server configuration, opens a local GUI Chromium window, issues a one-time remote mobile browser URL (CDP Screencast + optional push notification), or races both simultaneously (auto mode, first-touch wins). IMPORTANT RESPONSE HANDLING: If this tool returns "Remote Handoff Ready", "Remote Handoff In Progress", or "Human Handoff In Progress", STOP calling tools immediately, share the one-time URL verbatim with the user (if present), ask them to complete the action and tap "Done & Close", and wait for their reply. Once the user confirms completion, call `handoff_to_human` or `browser_snapshot` to resume with the synced session.',
   inputSchema: {
     type: 'object',
     properties: {
       reason: {
         type: 'string',
         description:
-          'Short description shown to the user explaining what action is needed (e.g. "Complete CAPTCHA verification", "Enter 2FA code").',
+          'Short description shown to the user explaining what action is needed (e.g. "Log in to CrowdWorks", "Complete CAPTCHA verification", "Enter 2FA code").',
       },
       url: {
         type: 'string',
@@ -65,13 +65,13 @@ const HANDOFF_TOOL = {
       target: {
         type: 'string',
         enum: ['auto', 'local', 'remote'],
-        description: 'Override configured handoff mode ("auto", "local", or "remote").',
+        description: 'Override configured handoff mode ("auto", "local", or "remote"). Usually omit to use the server default.',
       },
     },
     additionalProperties: false,
   },
   annotations: {
-    title: 'Hand off browser task to human (Local GUI / Remote URL)',
+    title: 'Hand off browser task to human (Local GUI / Remote Mobile URL)',
     readOnlyHint: false,
     destructiveHint: false,
     openWorldHint: true,
@@ -81,7 +81,7 @@ const HANDOFF_TOOL = {
 const AUTO_LOGIN_TOOL = {
   name: 'browser_auto_login',
   description:
-    'Log in to the currently open page using configured credential metadata (Bitwarden / 1Password) matching the page hostname, fetching passwords on demand without storing them on disk. When multiple accounts exist without id, picks the newest by default (or oldest via pick="oldest"). If no credentials exist or a challenge/CAPTCHA blocks auto-login, checks desktop lock/GUI state and hands off to a visible browser window for human completion.',
+    'ALWAYS call this FIRST when a navigated page requires login instead of asking the user for passwords in chat or giving up. Matches the active tab hostname against configured Bitwarden/1Password metadata and fills credentials on demand without storing plaintext passwords on disk. If no saved credentials match or a CAPTCHA/2FA challenge appears, this tool AUTOMATICALLY falls back to `handoff_to_human` (opening a local browser window and/or issuing a one-time mobile remote URL). If the response says "Remote Handoff Ready" or "In Progress", stop calling tools, show any returned URL verbatim to the user, and wait for them to finish and click "Done & Close".',
   inputSchema: {
     type: 'object',
     properties: {
@@ -99,7 +99,7 @@ const AUTO_LOGIN_TOOL = {
         type: 'integer',
         minimum: 5,
         maximum: 45,
-        description: 'Seconds to wait for user activity if falling back to the visible GUI window (default: 20, max: 45).',
+        description: 'Seconds to wait for user activity if falling back to human handoff (default: 20, max: 45).',
       },
     },
     additionalProperties: false,
@@ -111,6 +111,26 @@ const AUTO_LOGIN_TOOL = {
     openWorldHint: true,
   },
 };
+
+export function buildServerInstructions({ credentialsEnabled = false, handoffMode = 'local' } = {}) {
+  const loginStep = credentialsEnabled
+    ? 'When a page redirects to a login screen, call `browser_auto_login` FIRST. Never ask the user for passwords in chat. If no credentials match or 2FA/CAPTCHA blocks login, `browser_auto_login` automatically starts human handoff.'
+    : 'When a page requires login, 2FA, CAPTCHA, or human approval, call `handoff_to_human`.';
+  const handoffSummary =
+    handoffMode === 'auto'
+      ? 'Human handoff runs in `auto` mode (starts local GUI if unlocked and a one-time mobile remote URL in parallel; first touch wins).'
+      : handoffMode === 'remote'
+        ? 'Human handoff runs in `remote` mode (issues a one-time mobile/remote browser URL via CDP Screencast).'
+        : 'Human handoff runs in `local` mode (opens a visible desktop browser window).';
+
+  return [
+    'playwright-mcp-dualhead maintains a persistent headless Chromium browser; open tabs and cookies carry over across tool calls.',
+    `1. Navigate with \`browser_navigate\`. ${loginStep}`,
+    `2. ${handoffSummary}`,
+    '3. If `browser_auto_login` or `handoff_to_human` returns `### Remote Handoff Ready`, `### Remote Handoff In Progress`, or `### Human Handoff In Progress`: DO NOT poll in a loop. Immediately reply to the user with the one-time URL verbatim (if provided), ask them to finish and tap "Done & Close", and wait for their reply.',
+    '4. Once the user replies that they finished, call `handoff_to_human` once (or `browser_snapshot`) to confirm completion and continue automating the authenticated page.',
+  ].join('\n');
+}
 
 async function getSnapshotContent(client) {
   try {
@@ -139,7 +159,7 @@ function formatRemoteResponse(res, reasonMessage, bannerReason) {
       content: [
         {
           type: 'text',
-          text: `### Remote Handoff In Progress\n${prefix}A remote device is actively controlling the browser (${bannerReason}). Ask the user to click "Done & Close" when finished, then check again.\nURL: ${res.shareUrl}`,
+          text: `### Remote Handoff In Progress\n${prefix}A remote device is actively controlling the browser (${bannerReason}).\nURL: ${res.shareUrl}\n\nNext step for assistant: Stop calling tools now. Ask the user to finish and tap "Done & Close", then wait for their reply before calling \`handoff_to_human\` or \`browser_snapshot\` to resume.`,
         },
       ],
       isError: false,
@@ -149,7 +169,7 @@ function formatRemoteResponse(res, reasonMessage, bannerReason) {
     content: [
       {
         type: 'text',
-        text: `### Remote Handoff Ready\n${prefix}Open this one-time URL on your phone or another browser to complete "${bannerReason}":\n${res.shareUrl}\nExpires in ${res.remainingTtlSeconds}s. Click "Done & Close" after completing the action, then check again.`,
+        text: `### Remote Handoff Ready\n${prefix}Open this one-time URL on your phone or another browser to complete "${bannerReason}":\n${res.shareUrl}\nExpires in ${res.remainingTtlSeconds}s.\n\nNext step for assistant: Stop calling tools now. Show the exact URL above to the user (a push notification was also sent if configured), ask them to open it, complete the action, tap "Done & Close", and reply when finished. After they reply, call \`handoff_to_human\` or \`browser_snapshot\` to resume.`,
       },
     ],
     isError: false,
@@ -429,7 +449,7 @@ async function runHumanHandoff({
       content: [
         {
           type: 'text',
-          text: `### Human Handoff In Progress\n${reasonMessage ? `${reasonMessage} ` : ''}Detected user interaction in the visible browser window (${bannerReason}). Ask the user to finish and click "Done & Close" (or close the window), then check again.`,
+          text: `### Human Handoff In Progress\n${reasonMessage ? `${reasonMessage} ` : ''}Detected user interaction in the visible browser window (${bannerReason}).\n\nNext step for assistant: Stop calling tools now. Ask the user to finish and click "Done & Close" (or close the window), then wait for their reply before calling \`handoff_to_human\` or \`browser_snapshot\` to resume.`,
         },
       ],
       isError: false,
@@ -535,11 +555,18 @@ async function createDualheadRuntime(options = {}) {
   await client.connect(clientTransport);
 
   const credentialsEnabled = Boolean(resolvedCredentialsPath);
+  const serverInstructions = buildServerInstructions({
+    credentialsEnabled,
+    handoffMode: resolvedHandoffMode,
+  });
 
   const createFrontendServer = () => {
     const frontendServer = new Server(
       { name: 'playwright-mcp-dualhead', version: pkg.version },
-      { capabilities: { tools: { listChanged: true } } },
+      {
+        capabilities: { tools: { listChanged: true } },
+        instructions: serverInstructions,
+      },
     );
     frontendServers.add(frontendServer);
 
@@ -557,6 +584,7 @@ async function createDualheadRuntime(options = {}) {
 
     frontendServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: args = {} } = request.params;
+      console.error(`[playwright-mcp-dualhead] Tool call: ${name}`);
 
       if (name === HANDOFF_TOOL.name) {
         const tracker = ensureTracker();

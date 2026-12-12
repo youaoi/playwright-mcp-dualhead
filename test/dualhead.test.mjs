@@ -32,7 +32,7 @@ import {
   extractTryCloudflareUrl,
   sendWebhookNotification,
 } from '../src/remote-tunnel.mjs';
-import { resolveHandoffMode, startHttpMcpServer } from '../src/server.mjs';
+import { buildServerInstructions, resolveHandoffMode, startHttpMcpServer } from '../src/server.mjs';
 import { buildOnePasswordIndexEntries } from '../src/providers/1password.mjs';
 import {
   buildBitwardenIndexEntries,
@@ -832,6 +832,9 @@ test('startHttpMcpServer preserves browser tabs across separate MCP sessions and
     });
     assert.equal(init1.status, 200);
     assert.ok(init1.sessionId);
+    assert.match(init1.data?.result?.instructions || '', /handoff_to_human/);
+    assert.match(buildServerInstructions({ credentialsEnabled: true, handoffMode: 'auto' }), /browser_auto_login/);
+    assert.match(buildServerInstructions({ credentialsEnabled: true, handoffMode: 'auto' }), /DO NOT poll/);
     await postMcp({ jsonrpc: '2.0', method: 'notifications/initialized' }, init1.sessionId);
 
     const nav = await postMcp(
