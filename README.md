@@ -24,7 +24,7 @@ Pure headless browser automation breaks as soon as a website presents a passkey 
 
 `playwright-mcp-dualhead` solves both:
 - **Headless first**: Runs silently with zero window clutter and auto-updated stable Chrome `User-Agent`.
-- **On-demand Human Handoff (`handoff_to_human`)**: Carries live session cookies & `localStorage` into a visible Chromium window with an inline **"Done & Close"** floating bar and macOS desktop notifications, then syncs the updated session straight back to headless.
+- **On-demand Human Handoff (`handoff_to_human`)**: Carries live session cookies & `localStorage` into a visible Chromium window (`960×620`) with an inline **"Done & Close"** floating bar and macOS desktop notifications, or issues a one-time **CDP Screencast** URL for phones/other machines (supporting simultaneous local + remote first-touch-wins in `--handoff-mode auto`), then syncs the updated session straight back to headless.
 - **On-demand Credential Auto-Login (`browser_auto_login`)**: Stores **no plaintext passwords on disk** (`credentials.json` holds metadata only). Fetches passwords in memory right before filling the form — supporting Bitwarden, 1Password, or optional `secrets.env` overrides.
 
 ---
@@ -41,9 +41,9 @@ MCP Client ──▶ playwright-mcp-dualhead (Headless @playwright/mcp)
                     │       └─ On CAPTCHA / missing entry / "Manual Login" ──▶ handoff_to_human
                     │
                     └──▶ handoff_to_human
-                            ├─ Check GUI / screen lock state (macOS ioreg / Linux DISPLAY)
-                            ├─ Open visible browser with live cookies & localStorage
-                            ├─ Monitor interaction (5–45s inactivity timeout)
+                            ├─ Mode: local / remote / auto (auto races Local GUI + Remote URL, first-touch wins)
+                            ├─ Local GUI: macOS/Linux screen lock check ──▶ 960×620 window + banner
+                            ├─ Remote Mobile/Web: CDP Screencast + WebSocket on /s/<token> + webhook notify
                             └─ Save updated storageState back to headless & reload page
 ```
 
@@ -59,6 +59,11 @@ MCP Client ──▶ playwright-mcp-dualhead (Headless @playwright/mcp)
     - No interaction within timeout → automatically closes window and returns an error.
     - User activity detected → leaves window open for completion and tells the AI to check back.
     - Completed & closed within timeout → persists cookies/`localStorage` (`--storage-state` if configured) and reloads the headless page immediately.
+- **Remote / Mobile Handoff via CDP Screencast (`--handoff-mode auto|remote|local`)**
+  - When away from your Mac or when your desktop screen is locked, `handoff_to_human` exposes an ephemeral one-time URL (`/s/<random-token>`) streaming the live headless page via `Page.startScreencast` over a zero-dependency WebSocket UI (supports tap-to-click, scroll, text input, Enter/Backspace/Reload, and **Done & Close**).
+  - Use your own HTTPS reverse proxy / Tailscale Serve (`--remote-url https://...`) or an ephemeral Cloudflare Quick Tunnel (`--remote-tunnel cloudflare`, requires `cloudflared`), plus optional push notifications (`--notify-webhook https://ntfy.sh/...`, Discord, Slack, or generic JSON).
+  - When `--remote-url` or `--remote-tunnel` is configured, `--handoff-mode` defaults to **`auto`**: if the desktop GUI is unlocked, it opens both the local window and the remote URL simultaneously and cancels the loser on first interaction (**first-touch wins**).
+  - *Limitation*: Remote CDP Screencast cannot interact with host-local OS security keys / WebAuthn Passkeys or scan QR codes requiring the device camera against the phone's own screen (use `target: "local"` for hardware passkeys).
 - **Zero-Plaintext On-Demand Auto-Login (`browser_auto_login`)**
   - Only exposed when `--credentials-file <path>` (or legacy `--bitwarden-file <path>`) is provided.
   - Syncs **metadata only** (`provider`, `itemId`, `vault`, `secretPrefix`, `idAlias`, `name`, `hosts`, `username`, timestamps) to `credentials.json`. No passwords are written to `credentials.json` or `secrets.env`.
@@ -195,6 +200,13 @@ npx -y supergateway \
 | `--pick <newest\|oldest>` | Default tie-breaker when multiple accounts match a host and `id` is omitted (default: `newest`) |
 | `--wait-timeout <sec>` | Inactivity timeout in seconds for human handoff (`5–45`, default: `20`) |
 | `--lang <en\|ja>` | Dialog, overlay, and notification language (auto-detected from `LANG` by default) |
+| `--handoff-mode <auto\|local\|remote>` | Handoff strategy (`auto` defaults to local+remote race when `--remote-url`/`--remote-tunnel` is set) |
+| `--remote-url <https://...>` | Base public/Tailscale HTTPS URL used to build one-time remote handoff links (`/s/<token>`) |
+| `--remote-tunnel <none\|cloudflare>` | Built-in tunnel provider (`cloudflare` spawns temporary `cloudflared tunnel --url`) |
+| `--remote-port <port>` | HTTP/WebSocket bind port for remote handoff (`0` = ephemeral port) |
+| `--remote-bind <host>` | Bind address for remote handoff HTTP server (default: `127.0.0.1`) |
+| `--remote-ttl <sec>` | One-time remote URL TTL in seconds (`60–900`, default: `300`) |
+| `--notify-webhook <url>` | Push notification webhook URL (`ntfy.sh`, Discord, Slack, or JSON POST) |
 | `--no-notify` | Disable OS desktop notifications |
 | `--no-startup-unlock` | Disable automatic Bitwarden unlock dialog on MCP startup |
 
@@ -211,6 +223,11 @@ npx -y supergateway \
 | `PLAYWRIGHT_AUTOLOGIN_DEFAULT_PICK` | Default `--pick` (`newest` or `oldest`) |
 | `PLAYWRIGHT_HANDOFF_WAIT_SECONDS` | Default `--wait-timeout` |
 | `PLAYWRIGHT_DUALHEAD_LANG` | UI/notification language (`en` or `ja`) |
+| `PLAYWRIGHT_HANDOFF_MODE` | Default `--handoff-mode` (`auto`, `local`, or `remote`) |
+| `PLAYWRIGHT_REMOTE_URL` | Default `--remote-url` base URL |
+| `PLAYWRIGHT_REMOTE_TUNNEL` | Default `--remote-tunnel` (`none` or `cloudflare`) |
+| `PLAYWRIGHT_REMOTE_PORT` / `PLAYWRIGHT_REMOTE_BIND` / `PLAYWRIGHT_REMOTE_TTL_SECONDS` | Remote handoff bind port, host, and TTL (`60–900`) |
+| `PLAYWRIGHT_NOTIFY_WEBHOOK` | Default `--notify-webhook` URL |
 | `PLAYWRIGHT_NO_STARTUP_UNLOCK` | Set to `1` to disable startup Bitwarden unlock prompt |
 | `BITWARDEN_FOLDER_NAME` / `BW_BIN` / `BW_SESSION` | Bitwarden folder scope, binary override, and session token |
 | `ONEPASSWORD_VAULT` / `OP_BIN` / `OP_SERVICE_ACCOUNT_TOKEN` | 1Password vault scope, binary override, and Service Account token |
@@ -222,8 +239,8 @@ npx -y supergateway \
 All standard `@playwright/mcp` tools are exposed transparently, plus:
 
 1. **`handoff_to_human`**
-   - Opens a visible browser window with live cookies & `localStorage` from the active headless tab.
-   - Parameters: `reason?`, `url?`, `waitTimeoutSeconds?` (`5–45`).
+   - Opens a visible browser window (`local`) or issues a one-time CDP Screencast URL (`remote`), or races both simultaneously on first touch (`auto`).
+   - Parameters: `reason?`, `url?`, `waitTimeoutSeconds?` (`5–45`), `target?` (`auto` | `local` | `remote`).
 2. **`browser_auto_login`** *(only exposed when `--credentials-file` / `--bitwarden-file` is set)*
    - Matches credentials by hostname (`https://` and `localhost`/`127.0.0.1` only), resolves password in memory, submits 1-step or 2-step login forms, and falls back to `handoff_to_human` on missing credentials, CAPTCHA/verification challenges, or manual choice.
    - Parameters: `id?`, `pick?` (`newest` | `oldest`), `waitTimeoutSeconds?` (`5–45`).

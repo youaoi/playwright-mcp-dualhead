@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -17,6 +19,16 @@ import {
   mergeStorageStates,
   parseIoConsoleLocked,
 } from '../src/handoff.mjs';
+import {
+  clampRemoteTtlSeconds,
+  createWsFrameDecoder,
+  encodeWsFrame,
+  getRemoteHandoffState,
+  scaleNormalizedPoint,
+  startRemoteHandoff,
+} from '../src/remote-handoff.mjs';
+import { extractTryCloudflareUrl } from '../src/remote-tunnel.mjs';
+import { resolveHandoffMode } from '../src/server.mjs';
 import { buildOnePasswordIndexEntries } from '../src/providers/1password.mjs';
 import {
   buildBitwardenIndexEntries,
@@ -460,4 +472,255 @@ test('mergeStorageStates, parseIoConsoleLocked, and clampWaitTimeoutSeconds', ()
   assert.equal(clampWaitTimeoutSeconds(undefined), 20);
   assert.equal(clampWaitTimeoutSeconds(2), 5);
   assert.equal(clampWaitTimeoutSeconds(120), 45);
+});
+
+function encodeMaskedWsText(text) {
+  const payload = Buffer.from(text, 'utf8');
+  const mask = crypto.randomBytes(4);
+  const masked = Buffer.allocUnsafe(payload.length);
+  for (let i = 0; i < payload.length; i += 1) {
+    masked[i] = payload[i] ^ mask[i & 3];
+  }
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x81;
+    header[1] = 0x80 | len;
+  } else {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+  }
+  return Buffer.concat([header, mask, masked]);
+}
+
+function connectWsClient(port, wsPath) {
+  return new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString('base64');
+    const socket = net.connect(port, '127.0.0.1', () => {
+      socket.write(
+        [
+          `GET ${wsPath} HTTP/1.1`,
+          `Host: 127.0.0.1:${port}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Key: ${key}`,
+          'Sec-WebSocket-Version: 13',
+          '\r\n',
+        ].join('\r\n'),
+      );
+    });
+
+    let handshakeBuf = Buffer.alloc(0);
+    let upgraded = false;
+    const frames = [];
+    const frameWaiters = [];
+    const closePromise = new Promise((resClose) => {
+      socket.once('close', () => resClose(frames.find((f) => f.opcode === 0x8) || null));
+    });
+
+    const decode = createWsFrameDecoder((frame) => {
+      frames.push(frame);
+      while (frameWaiters.length > 0) {
+        const w = frameWaiters.shift();
+        w(frame);
+      }
+    });
+
+    socket.on('data', (chunk) => {
+      if (upgraded) {
+        decode(chunk);
+        return;
+      }
+      handshakeBuf = Buffer.concat([handshakeBuf, chunk]);
+      const idx = handshakeBuf.indexOf('\r\n\r\n');
+      if (idx === -1) return;
+      const head = handshakeBuf.subarray(0, idx).toString('utf8');
+      if (!head.startsWith('HTTP/1.1 101')) {
+        reject(new Error(`Unexpected WS response: ${head.split('\r\n')[0]}`));
+        socket.destroy();
+        return;
+      }
+      upgraded = true;
+      const leftover = handshakeBuf.subarray(idx + 4);
+      if (leftover.length > 0) decode(leftover);
+      resolve({
+        socket,
+        frames,
+        closePromise,
+        sendJson(obj) {
+          socket.write(encodeMaskedWsText(JSON.stringify(obj)));
+        },
+        waitForFrame(predicate, timeoutMs = 2000) {
+          const existing = frames.find(predicate);
+          if (existing) return Promise.resolve(existing);
+          return new Promise((res, rej) => {
+            const timer = setTimeout(() => rej(new Error('Timed out waiting for WS frame')), timeoutMs);
+            const check = (f) => {
+              if (predicate(f)) {
+                clearTimeout(timer);
+                res(f);
+              } else {
+                frameWaiters.push(check);
+              }
+            };
+            frameWaiters.push(check);
+          });
+        },
+      });
+    });
+
+    socket.once('error', reject);
+  });
+}
+
+test('remote helpers: resolveHandoffMode, clampRemoteTtlSeconds, scaleNormalizedPoint, extractTryCloudflareUrl, WS codec', () => {
+  assert.equal(resolveHandoffMode({}), 'local');
+  assert.equal(resolveHandoffMode({ remoteUrl: 'https://mcp.example.com' }), 'auto');
+  assert.equal(resolveHandoffMode({ remoteTunnel: 'cloudflare' }), 'auto');
+  assert.equal(resolveHandoffMode({ handoffMode: 'remote', remoteUrl: 'https://mcp.example.com' }), 'remote');
+  assert.equal(resolveHandoffMode({ handoffMode: 'local', remoteTunnel: 'cloudflare' }), 'local');
+
+  assert.equal(clampRemoteTtlSeconds(undefined), 300);
+  assert.equal(clampRemoteTtlSeconds(10), 60);
+  assert.equal(clampRemoteTtlSeconds(2000), 900);
+
+  assert.deepEqual(scaleNormalizedPoint(0.5, 0.25, 1280, 800), { x: 640, y: 200 });
+  assert.deepEqual(scaleNormalizedPoint(-1, 2, 1000, 500), { x: 0, y: 500 });
+
+  assert.equal(
+    extractTryCloudflareUrl('INF +--- https://bright-cloud-demo.trycloudflare.com ---+'),
+    'https://bright-cloud-demo.trycloudflare.com',
+  );
+  assert.equal(extractTryCloudflareUrl('no url yet'), null);
+
+  const decoded = [];
+  const decode = createWsFrameDecoder((f) => decoded.push(f));
+  const mediumText = 'x'.repeat(200);
+  const packet = Buffer.concat([encodeWsFrame(0x1, Buffer.from('hello')), encodeMaskedWsText(mediumText)]);
+  decode(packet.subarray(0, 4));
+  decode(packet.subarray(4));
+  assert.equal(decoded.length, 2);
+  assert.equal(decoded[0].payload.toString('utf8'), 'hello');
+  assert.equal(decoded[1].payload.toString('utf8'), mediumText);
+});
+
+test('startRemoteHandoff serves one-time UI, streams screencast, dispatches CDP input, rejects 2nd client, and finishes cleanly', async () => {
+  const cdpCalls = [];
+  const cdpHandlers = new Map();
+  const fakeCdp = {
+    on(event, fn) {
+      cdpHandlers.set(event, fn);
+    },
+    async send(method, params = {}) {
+      cdpCalls.push({ method, params });
+      if (method === 'Page.captureScreenshot') {
+        return { data: Buffer.from('fake-jpeg').toString('base64') };
+      }
+      return {};
+    },
+    async detach() {
+      cdpCalls.push({ method: 'detach' });
+    },
+  };
+
+  let persistedCalls = 0;
+  const pageHandlers = new Map();
+  const fakePage = {
+    url: () => 'https://example.com/login',
+    viewportSize: () => ({ width: 1280, height: 800 }),
+    context: () => ({
+      newCDPSession: async () => fakeCdp,
+    }),
+    on(ev, fn) {
+      pageHandlers.set(ev, fn);
+    },
+    off(ev) {
+      pageHandlers.delete(ev);
+    },
+    async reload() {},
+  };
+
+  let clientConnectedHook = 0;
+  const handle = await startRemoteHandoff({
+    page: fakePage,
+    reason: 'Enter 2FA code',
+    lang: 'en',
+    remoteBind: '127.0.0.1',
+    remotePort: 0,
+    ttlSeconds: 120,
+    storagePath: '/tmp/test-storage.json',
+    persistStateFn: async () => {
+      persistedCalls += 1;
+      return true;
+    },
+    onClientConnect: () => {
+      clientConnectedHook += 1;
+    },
+  });
+
+  try {
+    const parsed = new URL(handle.shareUrl);
+    assert.match(parsed.pathname, /^\/s\/[A-Za-z0-9_-]{32}$/);
+    assert.equal(getRemoteHandoffState().active, true);
+
+    const badRes = await fetch(`${parsed.origin}/s/invalid-token`);
+    assert.equal(badRes.status, 404);
+
+    const htmlRes = await fetch(handle.shareUrl);
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get('cache-control'), 'no-store, no-cache, must-revalidate');
+    const html = await htmlRes.text();
+    assert.match(html, /Enter 2FA code/);
+
+    const port = Number(parsed.port);
+    const waitOnConnect = handle.waitForProgress(5);
+    const ws1 = await connectWsClient(port, `/ws/${handle.token}`);
+    assert.equal((await waitOnConnect).status, 'remote_active');
+    const frameMsg = await ws1.waitForFrame((f) => {
+      if (f.opcode !== 0x1) return false;
+      const j = JSON.parse(f.payload.toString('utf8'));
+      return j.type === 'frame';
+    });
+    assert.equal(JSON.parse(frameMsg.payload.toString('utf8')).data, Buffer.from('fake-jpeg').toString('base64'));
+    assert.equal(clientConnectedHook, 1);
+
+    const ws2 = await connectWsClient(port, `/ws/${handle.token}`);
+    const ws2Close = await ws2.closePromise;
+    assert.ok(ws2Close);
+    assert.equal(ws2Close.payload.readUInt16BE(0), 4001);
+
+    ws1.sendJson({ type: 'click', x: 0.5, y: 0.25 });
+    ws1.sendJson({ type: 'insertText', text: '123456' });
+    ws1.sendJson({ type: 'key', key: 'Enter' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    ws1.sendJson({ type: 'finish' });
+    const closedFrame = await ws1.waitForFrame((f) => {
+      if (f.opcode !== 0x1) return false;
+      const j = JSON.parse(f.payload.toString('utf8'));
+      return j.type === 'closed';
+    });
+    assert.ok(closedFrame);
+    assert.equal(handle.isFinished, true);
+    const outcome = await handle.waitForProgress(5);
+    assert.equal(outcome.status, 'completed');
+    assert.equal(persistedCalls, 1);
+
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed' && c.params.x === 640 && c.params.y === 200));
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.insertText' && c.params.text === '123456'));
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'Enter'));
+    assert.ok(cdpCalls.some((c) => c.method === 'Page.stopScreencast'));
+    assert.ok(cdpCalls.some((c) => c.method === 'detach'));
+
+    const postState = getRemoteHandoffState();
+    assert.equal(postState.active, false);
+    assert.equal(postState.recentCompleted.url, 'https://example.com/login');
+    assert.equal(getRemoteHandoffState().recentCompleted, undefined);
+    ws1.socket.destroy();
+  } finally {
+    await handle.cancel().catch(() => {});
+  }
 });

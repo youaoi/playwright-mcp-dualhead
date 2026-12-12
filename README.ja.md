@@ -30,9 +30,9 @@ MCP クライアント ──▶ playwright-mcp-dualhead (通常は Headless @pl
                           │       └─ CAPTCHA / 認証情報なし / 手動ログイン選択時 ──▶ handoff_to_human
                           │
                           └──▶ handoff_to_human
-                                  ├─ 画面ロック / GUI 状態チェック (macOS ioreg / Linux DISPLAY)
-                                  ├─ Cookie / localStorage を引き継いで表示ブラウザを起動
-                                  ├─ 操作を監視（無操作 5〜45 秒でタイムアウト自動終了）
+                                  ├─ モード: local / remote / auto（auto はローカルGUIとリモートURLを同時起動し先着優先）
+                                  ├─ ローカルGUI: 画面ロックチェック ──▶ 960×620 ウィンドウ + フローティングバー
+                                  ├─ リモートスマホ操作: CDP Screencast + WebSocket（/s/<token>）+ Webhook 通知
                                   └─ 完了後 storageState を保存して Headless 側を即時リロード
 ```
 
@@ -45,6 +45,11 @@ MCP クライアント ──▶ playwright-mcp-dualhead (通常は Headless @pl
     - タイムアウトまで操作なし → ウィンドウを自動クローズしてエラー返却
     - 操作を検知 → 完了するまでウィンドウを維持し、AI 側へ「作業中」を通知
     - 完了して閉じる → セッションを `--storage-state` へ保存し、ヘッドレス側を即座にリロード
+- **スマホ／別マシン向けリモート引き継ぎ（CDP Screencast / `--handoff-mode auto|remote|local`）**
+  - 外出先や Mac がスリープ／画面ロック中でも、ヘッドレスページを `Page.startScreencast` でリアルタイム配信するワンタイム URL（`/s/<ランダムトークン>`）を発行し、スマホブラウザ上からタップ・スクロール・テキスト送信・Enter/Backspace/リロード・「完了して閉じる」操作ができます（追加 npm 依存なしの軽量 HTTP + WebSocket UI）。
+  - 自前の HTTPS リバースプロキシ／Tailscale Serve（`--remote-url https://...`）や一時 Cloudflare Tunnel（`--remote-tunnel cloudflare`、`cloudflared` 利用）、Push 通知 Webhook（`--notify-webhook https://ntfy.sh/...` / Discord / Slack / 汎用 JSON）に対応しています。
+  - `--remote-url` または `--remote-tunnel` 設定時は `--handoff-mode` が既定で **`auto`** になり、Mac の画面ロック解除中なら**ローカル GUI ウィンドウとリモート URL を同時起動して先着優先（First-Touch Wins）**で片方を自動終了します。
+  - *制約*: リモート Screencast はサーバー側のブラウザ画面のみ転送するため、手元端末の OS 生体認証パスキー（WebAuthn）や同一スマホカメラでの QR 読み取りには非対応です（ハードウェアパスキー等は `target: "local"` を使用）。
 - **パスワード非保存・都度取得の自動ログイン（`browser_auto_login`）**
   - `--credentials-file <path>`（旧 `--bitwarden-file <path>`）指定時のみツールを公開します。
   - `credentials.json` には**メタデータのみ**（`provider`, `itemId`, `vault`, `secretPrefix`, `idAlias`, `name`, `hosts`, `username`, 日時）を保存し、**パスワード平文も `secrets.env` も保存しません**。
@@ -173,6 +178,13 @@ npx -y supergateway \
 | `--pick <newest\|oldest>` | `id` 省略時に複数アカウントがあった場合の選択方針（既定: `newest`） |
 | `--wait-timeout <sec>` | `handoff_to_human` 時の無操作タイムアウト秒数（`5〜45`、既定: `20`） |
 | `--lang <en\|ja>` | ダイアログ・オーバーレイ・通知の言語（既定: 環境変数 `LANG` から自動判定） |
+| `--handoff-mode <auto\|local\|remote>` | 引き継ぎ方式（`--remote-url`/`--remote-tunnel` 指定時の既定は先着優先の `auto`） |
+| `--remote-url <https://...>` | ワンタイムリモート URL（`/s/<token>`）の公開ベース URL（Tailscale Serve 等） |
+| `--remote-tunnel <none\|cloudflare>` | トンネル機能（`cloudflare` は一時的な `cloudflared tunnel --url` を自動起動） |
+| `--remote-port <port>` | リモート引き継ぎ用 HTTP/WebSocket ポート（`0` で空きポート自動割当） |
+| `--remote-bind <host>` | リモート引き継ぎ HTTP サーバーのバインドアドレス（既定: `127.0.0.1`） |
+| `--remote-ttl <sec>` | ワンタイムリモート URL の有効秒数（`60〜900`、既定: `300`） |
+| `--notify-webhook <url>` | リモート URL 発行時の通知先 Webhook（`ntfy.sh`, Discord, Slack, 汎用 JSON） |
 | `--no-notify` | OS デスクトップ通知を無効化 |
 | `--no-startup-unlock` | MCP 起動時の Bitwarden 自動アンロックダイアログを無効化 |
 
@@ -189,6 +201,11 @@ npx -y supergateway \
 | `PLAYWRIGHT_AUTOLOGIN_DEFAULT_PICK` | `--pick` の既定値（`newest` / `oldest`） |
 | `PLAYWRIGHT_HANDOFF_WAIT_SECONDS` | `--wait-timeout` の既定秒数 |
 | `PLAYWRIGHT_DUALHEAD_LANG` | 表示言語（`en` / `ja`） |
+| `PLAYWRIGHT_HANDOFF_MODE` | `--handoff-mode` の既定値（`auto` / `local` / `remote`） |
+| `PLAYWRIGHT_REMOTE_URL` | `--remote-url` の既定ベース URL |
+| `PLAYWRIGHT_REMOTE_TUNNEL` | `--remote-tunnel` の既定値（`none` / `cloudflare`） |
+| `PLAYWRIGHT_REMOTE_PORT` / `PLAYWRIGHT_REMOTE_BIND` / `PLAYWRIGHT_REMOTE_TTL_SECONDS` | リモート HTTP バインドポート・アドレス・有効秒数（`60〜900`） |
+| `PLAYWRIGHT_NOTIFY_WEBHOOK` | `--notify-webhook` の既定 URL |
 | `PLAYWRIGHT_NO_STARTUP_UNLOCK` | `1` にすると起動時 Bitwarden アンロック確認をスキップ |
 | `BITWARDEN_FOLDER_NAME` / `BW_BIN` / `BW_SESSION` | Bitwarden 対象フォルダ・バイナリパス・セッションキー |
 | `ONEPASSWORD_VAULT` / `OP_BIN` / `OP_SERVICE_ACCOUNT_TOKEN` | 1Password 対象 Vault・バイナリパス・Service Account トークン |
@@ -200,8 +217,8 @@ npx -y supergateway \
 標準の `@playwright/mcp` 全ツールに加えて、以下のツールを提供します：
 
 1. **`handoff_to_human`**
-   - 現在のヘッドレスタブのセッションを引き継いだ GUI ブラウザウィンドウを開き、人間へ操作を引き継ぎます。
-   - 引数: `reason?`, `url?`, `waitTimeoutSeconds?` (`5〜45`)
+   - 現在のヘッドレスタブのセッションを引き継いで、ローカル GUI ブラウザ（`local`）またはワンタイム CDP Screencast URL（`remote`）、あるいは両方同時起動の先着優先（`auto`）で人間へ引き継ぎます。
+   - 引数: `reason?`, `url?`, `waitTimeoutSeconds?` (`5〜45`), `target?` (`auto` | `local` | `remote`)
 2. **`browser_auto_login`** *（`--credentials-file` / `--bitwarden-file` 指定時のみ公開）*
    - `https://` または `localhost` / `127.0.0.1` のホスト名で認証情報を特定し、都度パスワードを取得して 1 段階／2 段階フォームへ入力・送信します。認証情報なし・CAPTCHA 検出・手動選択時は自動で `handoff_to_human` へ引き継ぎます。
    - 引数: `id?`, `pick?` (`newest` | `oldest`), `waitTimeoutSeconds?` (`5〜45`)

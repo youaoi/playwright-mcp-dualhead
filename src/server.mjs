@@ -24,8 +24,13 @@ import {
   checkGuiAvailability,
   clampWaitTimeoutSeconds,
   openHandoffWindow,
+  persistContextStorageState,
 } from './handoff.mjs';
 import { getMessages } from './i18n.mjs';
+import {
+  getRemoteHandoffState,
+  startRemoteHandoff,
+} from './remote-handoff.mjs';
 import { resolveLatestChromeUserAgent } from './resolve-ua.mjs';
 
 const require = createRequire(import.meta.url);
@@ -35,7 +40,7 @@ const { ensureTracker } = require('./tab-tracker.cjs');
 const HANDOFF_TOOL = {
   name: 'handoff_to_human',
   description:
-    'Hand off browser control to the human user by opening a visible GUI browser window (carrying over current session cookies/localStorage). Use whenever human intervention is needed (unexpected CAPTCHA/verification challenge, 2FA, passkey, manual login, approval dialog, etc.). Checks if the desktop GUI is unlocked/available first; if unavailable returns an error, otherwise waits up to waitTimeoutSeconds (default 20s) for user activity.',
+    'Hand off browser control to the human user, either via a visible local GUI browser window (carrying over session cookies/localStorage) or via a one-time remote CDP Screencast URL for mobile / other machines. Use whenever human intervention is needed (CAPTCHA, 2FA, passkey, manual login, approval dialog). In auto mode when remote handoff is configured, starts local GUI (if unlocked) and remote URL simultaneously on a first-touch-wins basis.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -46,19 +51,24 @@ const HANDOFF_TOOL = {
       },
       url: {
         type: 'string',
-        description: 'Target URL to open in the GUI window. Defaults to the current active tab URL.',
+        description: 'Target URL to open. Defaults to the current active tab URL.',
       },
       waitTimeoutSeconds: {
         type: 'integer',
         minimum: 5,
         maximum: 45,
-        description: 'Seconds to wait for user activity before timing out and closing the window (default: 20, max: 45).',
+        description: 'Seconds to wait for user activity before returning/timing out (default: 20, max: 45).',
+      },
+      target: {
+        type: 'string',
+        enum: ['auto', 'local', 'remote'],
+        description: 'Override configured handoff mode ("auto", "local", or "remote").',
       },
     },
     additionalProperties: false,
   },
   annotations: {
-    title: 'Hand off browser task to human GUI',
+    title: 'Hand off browser task to human (Local GUI / Remote URL)',
     readOnlyHint: false,
     destructiveHint: false,
     openWorldHint: true,
@@ -108,6 +118,41 @@ async function getSnapshotContent(client) {
   }
 }
 
+export function resolveHandoffMode({ handoffMode, remoteUrl, remoteTunnel } = {}) {
+  const clean = String(handoffMode || '').trim().toLowerCase();
+  if (clean === 'local' || clean === 'remote' || clean === 'auto') {
+    return clean;
+  }
+  if (remoteUrl || (remoteTunnel && remoteTunnel !== 'none')) {
+    return 'auto';
+  }
+  return 'local';
+}
+
+function formatRemoteResponse(res, reasonMessage, bannerReason) {
+  const prefix = reasonMessage ? `${reasonMessage} ` : '';
+  if (res.status === 'remote_active') {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `### Remote Handoff In Progress\n${prefix}A remote device is actively controlling the browser (${bannerReason}). Ask the user to click "Done & Close" when finished, then check again.\nURL: ${res.shareUrl}`,
+        },
+      ],
+      isError: false,
+    };
+  }
+  return {
+    content: [
+      {
+        type: 'text',
+        text: `### Remote Handoff Ready\n${prefix}Open this one-time URL on your phone or another browser to complete "${bannerReason}":\n${res.shareUrl}\nExpires in ${res.remainingTtlSeconds}s. Click "Done & Close" after completing the action, then check again.`,
+      },
+    ],
+    isError: false,
+  };
+}
+
 async function runHumanHandoff({
   client,
   page,
@@ -119,9 +164,127 @@ async function runHumanHandoff({
   reasonMessage,
   bannerReason,
   waitTimeoutSeconds,
+  handoffMode = 'local',
+  targetOverride,
+  remoteConfig = {},
 }) {
+  const existingRemote = getRemoteHandoffState();
+  const seconds = clampWaitTimeoutSeconds(waitTimeoutSeconds);
+
+  if (existingRemote.recentCompleted) {
+    const snap = await getSnapshotContent(client);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `### Human Handoff Completed\nRemote handoff action finished and session state is live in headless browser. Current URL: ${page ? page.url() : existingRemote.recentCompleted.url}`,
+        },
+        ...snap,
+      ],
+      isError: false,
+    };
+  }
+
+  if (existingRemote.active) {
+    const res = await existingRemote.session.handle.waitForProgress(seconds);
+    if (res.status === 'completed') {
+      const snap = await getSnapshotContent(client);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `### Human Handoff Completed\nRemote handoff finished and session state is live in headless browser. Current URL: ${page ? page.url() : targetUrl}`,
+          },
+          ...snap,
+        ],
+        isError: false,
+      };
+    }
+    return formatRemoteResponse(res, reasonMessage, bannerReason);
+  }
+
+  const effectiveMode = resolveHandoffMode({
+    handoffMode: targetOverride || handoffMode,
+    remoteUrl: remoteConfig.remoteUrl,
+    remoteTunnel: remoteConfig.remoteTunnel,
+  });
+
+  const startRemote = async (onClientConnect) => {
+    if (!page) {
+      throw new Error('No active headless tab is available for remote handoff.');
+    }
+    if (targetUrl && page.url() !== targetUrl) {
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+    }
+    return startRemoteHandoff({
+      page,
+      reason: bannerReason,
+      lang,
+      remoteUrl: remoteConfig.remoteUrl,
+      remoteTunnel: remoteConfig.remoteTunnel,
+      remotePort: remoteConfig.remotePort,
+      remoteBind: remoteConfig.remoteBind,
+      ttlSeconds: remoteConfig.remoteTtlSeconds,
+      notifyWebhook: remoteConfig.notifyWebhook,
+      storagePath,
+      persistStateFn: persistContextStorageState,
+      onClientConnect,
+    });
+  };
+
+  if (effectiveMode === 'remote') {
+    let remoteHandle;
+    try {
+      remoteHandle = await startRemote();
+    } catch (err) {
+      const snap = await getSnapshotContent(client);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `### Error\n${reasonMessage ? `${reasonMessage} ` : ''}Failed to start remote handoff: ${err.message}`,
+          },
+          ...snap,
+        ],
+        isError: true,
+      };
+    }
+    const res = await remoteHandle.waitForProgress(seconds);
+    if (res.status === 'completed') {
+      const snap = await getSnapshotContent(client);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `### Human Handoff Completed\nRemote handoff finished and session state is live in headless browser. Current URL: ${page ? page.url() : targetUrl}`,
+          },
+          ...snap,
+        ],
+        isError: false,
+      };
+    }
+    return formatRemoteResponse(res, reasonMessage, bannerReason);
+  }
+
   const gui = await checkGuiAvailability();
   if (!gui.available) {
+    if (effectiveMode === 'auto') {
+      return runHumanHandoff({
+        client,
+        page,
+        targetUrl,
+        userAgent,
+        storagePath,
+        lang,
+        notify,
+        reasonMessage,
+        bannerReason,
+        waitTimeoutSeconds: seconds,
+        handoffMode: 'remote',
+        targetOverride: 'remote',
+        remoteConfig,
+      });
+    }
     const snap = await getSnapshotContent(client);
     return {
       content: [
@@ -135,7 +298,16 @@ async function runHumanHandoff({
     };
   }
 
-  const seconds = clampWaitTimeoutSeconds(waitTimeoutSeconds);
+  let remoteHandle = null;
+  let cancelLocal = null;
+  if (effectiveMode === 'auto' && page) {
+    try {
+      remoteHandle = await startRemote(() => cancelLocal?.());
+    } catch (err) {
+      console.error(`[playwright-mcp-dualhead] Auto remote handoff setup skipped: ${err.message}`);
+    }
+  }
+
   let interactiveResult;
   try {
     interactiveResult = await openHandoffWindow({
@@ -148,8 +320,31 @@ async function runHumanHandoff({
       notify,
       waitForActivity: true,
       waitTimeoutSeconds: seconds,
+      onUserActivity: remoteHandle ? () => remoteHandle.cancel() : undefined,
+      registerCancel: remoteHandle
+        ? (fn) => {
+            cancelLocal = fn;
+            if (remoteHandle.isConnected) {
+              void fn();
+            }
+          }
+        : undefined,
     });
   } catch (err) {
+    if (remoteHandle && !remoteHandle.isFinished) {
+      if (remoteHandle.isConnected) {
+        return formatRemoteResponse(
+          { status: 'remote_active', shareUrl: remoteHandle.shareUrl, remainingTtlSeconds: remoteHandle.remainingTtlSeconds },
+          reasonMessage,
+          bannerReason,
+        );
+      }
+      return formatRemoteResponse(
+        { status: 'remote_pending', shareUrl: remoteHandle.shareUrl, remainingTtlSeconds: remoteHandle.remainingTtlSeconds },
+        reasonMessage,
+        bannerReason,
+      );
+    }
     return {
       content: [
         {
@@ -161,7 +356,56 @@ async function runHumanHandoff({
     };
   }
 
+  if (interactiveResult.status === 'cancelled_by_remote' && remoteHandle) {
+    if (remoteHandle.isFinished) {
+      const snap = await getSnapshotContent(client);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `### Human Handoff Completed\nRemote handoff finished and session state is live in headless browser. Current URL: ${page ? page.url() : targetUrl}`,
+          },
+          ...snap,
+        ],
+        isError: false,
+      };
+    }
+    return formatRemoteResponse(
+      {
+        status: 'remote_active',
+        shareUrl: remoteHandle.shareUrl,
+        remainingTtlSeconds: remoteHandle.remainingTtlSeconds,
+      },
+      reasonMessage,
+      bannerReason,
+    );
+  }
+
   if (interactiveResult.status === 'timeout') {
+    if (remoteHandle) {
+      if (remoteHandle.isFinished) {
+        const snap = await getSnapshotContent(client);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `### Human Handoff Completed\nRemote handoff finished and session state is live in headless browser. Current URL: ${page ? page.url() : targetUrl}`,
+            },
+            ...snap,
+          ],
+          isError: false,
+        };
+      }
+      return formatRemoteResponse(
+        {
+          status: remoteHandle.isConnected ? 'remote_active' : 'remote_pending',
+          shareUrl: remoteHandle.shareUrl,
+          remainingTtlSeconds: remoteHandle.remainingTtlSeconds,
+        },
+        reasonMessage,
+        bannerReason,
+      );
+    }
     return {
       content: [
         {
@@ -171,6 +415,10 @@ async function runHumanHandoff({
       ],
       isError: true,
     };
+  }
+
+  if (remoteHandle && !remoteHandle.isConnected) {
+    await remoteHandle.cancel().catch(() => {});
   }
 
   if (interactiveResult.status === 'active') {
@@ -218,9 +466,25 @@ export async function startMcpServer(options = {}) {
     lang = 'en',
     notify = true,
     startupUnlock = true,
+    handoffMode,
+    remoteUrl,
+    remoteTunnel = 'none',
+    remotePort = 0,
+    remoteBind = '127.0.0.1',
+    remoteTtlSeconds = 300,
+    notifyWebhook,
     viewportSize,
   } = options;
   const resolvedCredentialsPath = credentialsPath || bitwardenPath;
+  const resolvedHandoffMode = resolveHandoffMode({ handoffMode, remoteUrl, remoteTunnel });
+  const remoteConfig = {
+    remoteUrl,
+    remoteTunnel,
+    remotePort,
+    remoteBind,
+    remoteTtlSeconds,
+    notifyWebhook,
+  };
 
   const userAgent = autoUa
     ? await resolveLatestChromeUserAgent({ explicitUa })
@@ -315,6 +579,9 @@ export async function startMcpServer(options = {}) {
         reasonMessage: '',
         bannerReason: args.reason || msg.defaultHandoffReason,
         waitTimeoutSeconds: args.waitTimeoutSeconds ?? defaultWaitTimeoutSeconds,
+        handoffMode: resolvedHandoffMode,
+        targetOverride: args.target,
+        remoteConfig,
       });
     }
 
@@ -354,6 +621,8 @@ export async function startMcpServer(options = {}) {
           reasonMessage: 'No credentials found in the configured index file.',
           bannerReason: msg.defaultLoginReason,
           waitTimeoutSeconds: waitSec,
+          handoffMode: resolvedHandoffMode,
+          remoteConfig,
         });
       }
 
@@ -372,6 +641,8 @@ export async function startMcpServer(options = {}) {
             reasonMessage: selection.error,
             bannerReason: msg.defaultLoginReason,
             waitTimeoutSeconds: waitSec,
+            handoffMode: resolvedHandoffMode,
+            remoteConfig,
           });
         }
         return {
@@ -410,6 +681,8 @@ export async function startMcpServer(options = {}) {
           bannerReason:
             outcome.reason === 'manual_handoff' ? msg.defaultBwManualReason : msg.defaultChallengeReason,
           waitTimeoutSeconds: waitSec,
+          handoffMode: resolvedHandoffMode,
+          remoteConfig,
         });
       }
 
@@ -429,6 +702,10 @@ export async function startMcpServer(options = {}) {
 
   const stdioTransport = new StdioServerTransport();
   frontendServer.onclose = async () => {
+    const activeRemote = getRemoteHandoffState();
+    if (activeRemote.active) {
+      await activeRemote.session.handle.cancel().catch(() => {});
+    }
     await client.close().catch(() => {});
     await upstreamServer.close().catch(() => {});
   };

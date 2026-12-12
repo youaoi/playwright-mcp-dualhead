@@ -24,6 +24,16 @@ const MESSAGES = {
       `Bitwarden unlock required for "${itemName}". Enter master password in the dialog.`,
     bwStartupUnlockNotify:
       'MCP started with Bitwarden integration locked. Enter your master password in the dialog to unlock.',
+    remoteTitle: 'Playwright MCP — Remote Handoff',
+    remoteBannerPending: (reason) => `${reason} — Tap/type below, then click "Done & Close"`,
+    remoteInputPlaceholder: 'Type or paste text / 2FA code...',
+    remoteSendText: 'Send',
+    remoteCompletedTitle: 'Handoff Completed',
+    remoteCompletedBody: 'Session saved. You can close this tab and return to your chat.',
+    remoteExpiredTitle: 'Session Expired',
+    remoteExpiredBody: 'This one-time remote link has expired or was cancelled.',
+    remoteBusyTitle: 'Already Claimed',
+    remoteBusyBody: 'Another browser window already claimed this remote session.',
   },
   ja: {
     bannerPending: (reason) =>
@@ -50,6 +60,16 @@ const MESSAGES = {
       `「${itemName}」の自動ログインのため Bitwarden のマスターパスワード入力が必要です。`,
     bwStartupUnlockNotify:
       'Bitwarden 連携がロック状態で MCP が起動しました。ダイアログからアンロックできます。',
+    remoteTitle: 'Playwright MCP — リモート操作',
+    remoteBannerPending: (reason) => `${reason} — 操作後に「完了して閉じる」を押してください`,
+    remoteInputPlaceholder: 'テキスト / 2FA コードを入力または貼付...',
+    remoteSendText: '送信',
+    remoteCompletedTitle: '操作が完了しました',
+    remoteCompletedBody: 'セッションを保存しました。このタブを閉じてチャットへ戻ってください。',
+    remoteExpiredTitle: 'セッション期限切れ',
+    remoteExpiredBody: 'このワンタイムリンクは期限切れまたはキャンセルされました。',
+    remoteBusyTitle: '他の端末で操作中です',
+    remoteBusyBody: 'すでに別のブラウザがこのリモートセッションに接続しています。',
   },
 };
 

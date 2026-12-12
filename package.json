@@ -1,6 +1,6 @@
 {
   "name": "playwright-mcp-dualhead",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Playwright MCP wrapper that runs headless by default and dynamically switches to a visible browser window for human handoff, with optional on-demand Bitwarden & 1Password auto-login.",
   "type": "module",
   "bin": {

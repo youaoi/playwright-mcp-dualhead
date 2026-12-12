@@ -79,6 +79,13 @@ Server options:
   --lang <en|ja>             Overlay & notification language (default: auto from LANG)
   --no-notify                Disable OS desktop notifications
   --no-startup-unlock        Do not prompt to unlock Bitwarden automatically on MCP startup
+  --handoff-mode <mode>      Handoff mode: local (default), remote, or auto (first-touch race)
+  --remote-url <url>         Public base URL for remote handoff (e.g. https://handoff.example.com)
+  --remote-tunnel <provider> Ephemeral public tunnel provider: none (default) or cloudflare
+  --remote-port <port>       Local HTTP/WS port for remote handoff (default: 0 = random free port)
+  --remote-bind <host>       Local bind address for remote handoff (default: 127.0.0.1)
+  --remote-ttl <sec>         Lifetime of one-time remote handoff link (60-900, default: 300)
+  --notify-webhook <url>     Webhook URL (ntfy/Discord/Slack/JSON) to send one-time handoff links
   -h, --help                 Show help
   -v, --version              Show version`);
 }
@@ -277,6 +284,15 @@ async function main() {
     process.env.PLAYWRIGHT_CREDENTIALS_FILE ||
     process.env.PLAYWRIGHT_BITWARDEN_FILE;
 
+  const remotePort = Number.parseInt(
+    flags['remote-port'] || process.env.PLAYWRIGHT_REMOTE_PORT || '0',
+    10,
+  );
+  const remoteTtl = Number.parseInt(
+    flags['remote-ttl'] || process.env.PLAYWRIGHT_REMOTE_TTL_SECONDS || '300',
+    10,
+  );
+
   await startMcpServer({
     autoUa: !flags.noAutoUa,
     userAgent: flags['user-agent'],
@@ -289,6 +305,13 @@ async function main() {
     lang: resolveLang(flags.lang),
     notify: !flags.noNotify,
     startupUnlock: !flags['no-startup-unlock'] && process.env.PLAYWRIGHT_NO_STARTUP_UNLOCK !== '1',
+    handoffMode: flags['handoff-mode'] || process.env.PLAYWRIGHT_HANDOFF_MODE,
+    remoteUrl: flags['remote-url'] || process.env.PLAYWRIGHT_REMOTE_URL,
+    remoteTunnel: flags['remote-tunnel'] || process.env.PLAYWRIGHT_REMOTE_TUNNEL || 'none',
+    remotePort: Number.isFinite(remotePort) ? remotePort : 0,
+    remoteBind: flags['remote-bind'] || process.env.PLAYWRIGHT_REMOTE_BIND || '127.0.0.1',
+    remoteTtlSeconds: Number.isFinite(remoteTtl) ? remoteTtl : 300,
+    notifyWebhook: flags['notify-webhook'] || process.env.PLAYWRIGHT_NOTIFY_WEBHOOK,
   });
 }
 

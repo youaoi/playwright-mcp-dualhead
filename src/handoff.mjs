@@ -119,6 +119,15 @@ function writeStorageStateAtomic(filePath, state) {
   fs.renameSync(tmpPath, filePath);
 }
 
+export async function persistContextStorageState(context, storagePath) {
+  if (!context || !storagePath) return null;
+  const currentExisting = readExistingStorageState(storagePath);
+  const liveState = await context.storageState();
+  const merged = mergeStorageStates(currentExisting, liveState);
+  writeStorageStateAtomic(storagePath, merged);
+  return merged;
+}
+
 /**
  * Send an OS desktop notification safely (currently macOS via osascript argv).
  */
@@ -258,6 +267,8 @@ export async function openHandoffWindow({
   waitForActivity = true,
   waitTimeoutSeconds = DEFAULT_WAIT_TIMEOUT_SECONDS,
   viewport = DEFAULT_HANDOFF_VIEWPORT,
+  onUserActivity,
+  registerCancel,
 }) {
   if (!isAllowedLoginUrl(url)) {
     throw new Error(`Only https:// or localhost URLs are allowed (got: ${url}).`);
@@ -339,7 +350,7 @@ export async function openHandoffWindow({
     }
   };
 
-  const finishSession = async ({ save = true } = {}) => {
+  const finishSession = async ({ save = true, statusOverride } = {}) => {
     if (finishing) return;
     finishing = true;
     clearInterval(pollTimer);
@@ -349,18 +360,29 @@ export async function openHandoffWindow({
       await persistAndSync();
     }
     activeSession = null;
-    notifyWaiters({ status: save ? 'completed' : 'timeout', url });
+    notifyWaiters({ status: statusOverride || (save ? 'completed' : 'timeout'), url });
     await browser.close().catch(() => {});
   };
 
+  if (typeof registerCancel === 'function') {
+    registerCancel(() => finishSession({ save: false, statusOverride: 'cancelled_by_remote' }));
+  }
+
   await context.exposeBinding('__mcpFinishHandoff', async () => {
+    const first = !userInteracted;
     userInteracted = true;
+    if (first && typeof onUserActivity === 'function') {
+      await Promise.resolve(onUserActivity()).catch(() => {});
+    }
     await finishSession({ save: true });
   });
 
   await context.exposeBinding('__mcpReportUserActivity', async () => {
     if (!userInteracted) {
       userInteracted = true;
+      if (typeof onUserActivity === 'function') {
+        await Promise.resolve(onUserActivity()).catch(() => {});
+      }
       notifyWaiters({ status: 'active', url });
     }
   });
