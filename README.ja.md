@@ -155,15 +155,17 @@ npx playwright-mcp-dualhead save-storage https://example.com \
   --storage-state ~/.config/playwright-mcp-dualhead/storage.json
 ```
 
-### 6. Remote Streamable HTTP 公開（`supergateway` 併用）
+### 6. ネイティブ共有ブラウザ Streamable HTTP モード（`--http-port`）
+
+`supergateway` を介さずに直接 Bearer 認証付き Streamable HTTP MCP サーバーとして起動できます。**全 MCP セッションが単一の常駐ヘッドレスブラウザ・タブ・Cookie・リモート Handoff 状態を共有**するため、ツール呼び出しごとにセッション切断（`DELETE /mcp`）＆再接続を行うクライアントでもタブやログイン状態が維持されます：
 
 ```bash
-npx -y supergateway \
-  --stdio "npx -y playwright-mcp-dualhead --storage-state ~/.config/playwright-mcp-dualhead/storage.json --credentials-file ~/.config/playwright-mcp-dualhead/credentials.json" \
-  --outputTransport streamableHttp \
-  --stateful \
-  --port 8789 \
-  --apiKey "your-secret-token"
+npx -y playwright-mcp-dualhead \
+  --http-port 8789 \
+  --http-host 127.0.0.1 \
+  --api-key "your-secret-token" \
+  --storage-state ~/.config/playwright-mcp-dualhead/storage.json \
+  --credentials-file ~/.config/playwright-mcp-dualhead/credentials.json
 ```
 
 ---
@@ -204,6 +206,12 @@ npx -y supergateway \
 | `--remote-bind <host>` | リモート引き継ぎ HTTP サーバーのバインドアドレス（既定: `127.0.0.1`） |
 | `--remote-ttl <sec>` | ワンタイムリモート URL の有効秒数（`60〜900`、既定: `300`） |
 | `--notify-webhook <url>` | リモート URL 発行時の通知先 Webhook（`ntfy.sh`, Discord, Slack, 汎用 JSON） |
+| `--http-port <port>` | stdio の代わりに共有ブラウザ Streamable HTTP MCP サーバーを `<port>` で起動 |
+| `--http-host <host>` | HTTP モードのバインドアドレス（既定: `127.0.0.1`） |
+| `--http-path <path>` | HTTP モードの MCP エンドポイントパス（既定: `/mcp`） |
+| `--health-endpoint <path>` | HTTP モードのヘルスチェックパス（既定: `/healthz`） |
+| `--api-key-file <path>` | HTTP モードの Bearer 鍵ファイル（1行1キー、`mtime` ホットリロード対応） |
+| `--api-key <token>` | HTTP モードの単一 Bearer 鍵 |
 | `--no-notify` | OS デスクトップ通知を無効化 |
 | `--no-startup-unlock` | MCP 起動時の Bitwarden 自動アンロックダイアログを無効化 |
 

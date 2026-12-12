@@ -178,15 +178,17 @@ npx playwright-mcp-dualhead save-storage https://example.com \
   --storage-state ~/.config/playwright-mcp-dualhead/storage.json
 ```
 
-### 6. Remote Streamable HTTP (via `supergateway`)
+### 6. Native Shared-Browser Streamable HTTP Mode (`--http-port`)
+
+Run directly as a Streamable HTTP MCP server with Bearer auth and a **single persistent browser runtime shared across MCP sessions** — so even clients that reconnect or send `DELETE /mcp` after every tool call keep open tabs, cookies, and active remote handoff links intact:
 
 ```bash
-npx -y supergateway \
-  --stdio "npx -y playwright-mcp-dualhead --storage-state ~/.config/playwright-mcp-dualhead/storage.json --credentials-file ~/.config/playwright-mcp-dualhead/credentials.json" \
-  --outputTransport streamableHttp \
-  --stateful \
-  --port 8789 \
-  --apiKey "your-secret-token"
+npx -y playwright-mcp-dualhead \
+  --http-port 8789 \
+  --http-host 127.0.0.1 \
+  --api-key "your-secret-token" \
+  --storage-state ~/.config/playwright-mcp-dualhead/storage.json \
+  --credentials-file ~/.config/playwright-mcp-dualhead/credentials.json
 ```
 
 ---
@@ -227,6 +229,12 @@ npx -y supergateway \
 | `--remote-bind <host>` | Bind address for remote handoff HTTP server (default: `127.0.0.1`) |
 | `--remote-ttl <sec>` | One-time remote URL TTL in seconds (`60–900`, default: `300`) |
 | `--notify-webhook <url>` | Push notification webhook URL (`ntfy.sh`, Discord, Slack, or JSON POST) |
+| `--http-port <port>` | Run built-in shared-browser Streamable HTTP MCP server on `<port>` instead of stdio |
+| `--http-host <host>` | Bind address for Streamable HTTP mode (default: `127.0.0.1`) |
+| `--http-path <path>` | MCP endpoint path for HTTP mode (default: `/mcp`) |
+| `--health-endpoint <path>` | Health check endpoint for HTTP mode (default: `/healthz`) |
+| `--api-key-file <path>` | Bearer API key file (one key per line, hot-reloaded via `mtime`) for HTTP mode |
+| `--api-key <token>` | Single Bearer API key for HTTP mode |
 | `--no-notify` | Disable OS desktop notifications |
 | `--no-startup-unlock` | Disable automatic Bitwarden unlock dialog on MCP startup |
 

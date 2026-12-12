@@ -19,7 +19,7 @@ import {
   unlockBitwardenToKeychain,
 } from '../src/providers/bitwarden.mjs';
 import { resolveLatestChromeUserAgent } from '../src/resolve-ua.mjs';
-import { startMcpServer } from '../src/server.mjs';
+import { startHttpMcpServer, startMcpServer } from '../src/server.mjs';
 
 const require = createRequire(import.meta.url);
 const pkg = require('../package.json');
@@ -86,6 +86,12 @@ Server options:
   --remote-bind <host>       Local bind address for remote handoff (default: 127.0.0.1)
   --remote-ttl <sec>         Lifetime of one-time remote handoff link (60-900, default: 300)
   --notify-webhook <url>     Webhook URL (ntfy/Discord/Slack/JSON) to send one-time handoff links
+  --http-port <port>         Run shared-browser Streamable HTTP MCP server on <port> instead of stdio
+  --http-host <host>         Bind host for Streamable HTTP MCP server (default: 127.0.0.1)
+  --http-path <path>         Endpoint path for Streamable HTTP MCP server (default: /mcp)
+  --health-endpoint <path>   Health check endpoint for HTTP mode (default: /healthz)
+  --api-key-file <path>      Bearer API key file (one key per line) for HTTP mode
+  --api-key <token>          Single Bearer API key for HTTP mode
   -h, --help                 Show help
   -v, --version              Show version`);
 }
@@ -293,7 +299,7 @@ async function main() {
     10,
   );
 
-  await startMcpServer({
+  const commonOptions = {
     autoUa: !flags.noAutoUa,
     userAgent: flags['user-agent'],
     storageStatePath: flags['storage-state'] || process.env.PLAYWRIGHT_STORAGE_STATE,
@@ -312,7 +318,33 @@ async function main() {
     remoteBind: flags['remote-bind'] || process.env.PLAYWRIGHT_REMOTE_BIND || '127.0.0.1',
     remoteTtlSeconds: Number.isFinite(remoteTtl) ? remoteTtl : 300,
     notifyWebhook: flags['notify-webhook'] || process.env.PLAYWRIGHT_NOTIFY_WEBHOOK,
-  });
+  };
+
+  const rawHttpPort = flags['http-port'] ?? process.env.PLAYWRIGHT_HTTP_PORT;
+  if (rawHttpPort !== undefined && String(rawHttpPort).trim() !== '') {
+    const httpPort = Number.parseInt(String(rawHttpPort), 10);
+    if (!Number.isFinite(httpPort) || httpPort < 0) {
+      throw new Error(`Invalid --http-port: ${rawHttpPort}`);
+    }
+    const handle = await startHttpMcpServer({
+      ...commonOptions,
+      httpPort,
+      httpHost: flags['http-host'] || process.env.PLAYWRIGHT_HTTP_HOST || '127.0.0.1',
+      httpPath: flags['http-path'] || process.env.PLAYWRIGHT_HTTP_PATH || '/mcp',
+      healthEndpoint: flags['health-endpoint'] || process.env.PLAYWRIGHT_HEALTH_ENDPOINT || '/healthz',
+      apiKey: flags['api-key'] || process.env.PLAYWRIGHT_API_KEY,
+      apiKeyFile: flags['api-key-file'] || process.env.PLAYWRIGHT_API_KEY_FILE || process.env.SUPERGATEWAY_API_KEY_FILE,
+    });
+    const shutdown = async () => {
+      await handle.close().catch(() => {});
+      process.exit(0);
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    return;
+  }
+
+  await startMcpServer(commonOptions);
 }
 
 main().catch((err) => {

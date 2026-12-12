@@ -32,7 +32,7 @@ import {
   extractTryCloudflareUrl,
   sendWebhookNotification,
 } from '../src/remote-tunnel.mjs';
-import { resolveHandoffMode } from '../src/server.mjs';
+import { resolveHandoffMode, startHttpMcpServer } from '../src/server.mjs';
 import { buildOnePasswordIndexEntries } from '../src/providers/1password.mjs';
 import {
   buildBitwardenIndexEntries,
@@ -768,4 +768,106 @@ test('sendWebhookNotification encodes non-ASCII ntfy Title headers using RFC 204
   assert.equal(calls.length, 1);
   assert.equal(calls[0].title, encoded);
   assert.equal(calls[0].click, 'https://example.com/s/abc');
+});
+
+test('startHttpMcpServer preserves browser tabs across separate MCP sessions and DELETE /mcp', async () => {
+  const http = await import('node:http');
+  const demoSite = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<html><head><title>Shared Tab Demo</title></head><body><h1>Still Here</h1></body></html>');
+  });
+  await new Promise((r) => demoSite.listen(0, '127.0.0.1', r));
+  const siteUrl = `http://127.0.0.1:${demoSite.address().port}/login`;
+
+  const srv = await startHttpMcpServer({
+    httpPort: 0,
+    httpHost: '127.0.0.1',
+    apiKey: 'test-secret-key',
+    autoUa: false,
+    notify: false,
+    startupUnlock: false,
+  });
+
+  async function postMcp(body, sessionId, auth = 'Bearer test-secret-key') {
+    const res = await fetch(srv.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        ...(auth ? { authorization: auth } : {}),
+        ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    const sid = res.headers.get('mcp-session-id') || sessionId;
+    const raw = await res.text();
+    let data = null;
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      data = JSON.parse(raw);
+    } else {
+      for (const line of raw.split(/\r?\n/)) {
+        if (line.startsWith('data: ')) {
+          try { data = JSON.parse(line.slice(6)); } catch {}
+        }
+      }
+    }
+    return { status: res.status, sessionId: sid, data, raw };
+  }
+
+  try {
+    const health = await fetch(`http://127.0.0.1:${srv.port}/healthz`);
+    assert.equal(health.status, 200);
+    assert.equal(await health.text(), 'ok');
+
+    const unauth = await postMcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, null, '');
+    assert.equal(unauth.status, 401);
+
+    // Session 1: navigate and then immediately DELETE session (mimics stateless/per-call MCP clients)
+    const init1 = await postMcp({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test-1', version: '1.0' } },
+    });
+    assert.equal(init1.status, 200);
+    assert.ok(init1.sessionId);
+    await postMcp({ jsonrpc: '2.0', method: 'notifications/initialized' }, init1.sessionId);
+
+    const nav = await postMcp(
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'browser_navigate', arguments: { url: siteUrl } } },
+      init1.sessionId,
+    );
+    assert.equal(nav.status, 200);
+    assert.match(nav.data?.result?.content?.[0]?.text || '', /Shared Tab Demo/);
+
+    const del = await fetch(srv.url, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer test-secret-key', 'mcp-session-id': init1.sessionId },
+    });
+    assert.equal(del.status, 200);
+
+    // Session 2: brand new MCP session must still see the same navigated tab!
+    const init2 = await postMcp({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test-2', version: '1.0' } },
+    });
+    assert.equal(init2.status, 200);
+    assert.notEqual(init2.sessionId, init1.sessionId);
+    await postMcp({ jsonrpc: '2.0', method: 'notifications/initialized' }, init2.sessionId);
+
+    const tabs = await postMcp(
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'browser_tabs', arguments: { action: 'list' } } },
+      init2.sessionId,
+    );
+    const tabsText = tabs.data?.result?.content?.map((c) => c.text).join('\n') || '';
+    assert.match(tabsText, /Shared Tab Demo/);
+    assert.match(tabsText, new RegExp(siteUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  } finally {
+    await srv.close();
+    demoSite.closeAllConnections?.();
+    await new Promise((r) => demoSite.close(r));
+  }
 });

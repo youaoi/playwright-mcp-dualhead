@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -449,10 +452,7 @@ async function runHumanHandoff({
   };
 }
 
-/**
- * Start the playwright-mcp-dualhead MCP server over stdio.
- */
-export async function startMcpServer(options = {}) {
+async function createDualheadRuntime(options = {}) {
   const {
     autoUa = true,
     userAgent: explicitUa,
@@ -522,114 +522,99 @@ export async function startMcpServer(options = {}) {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await upstreamServer.connect(serverTransport);
 
-  const frontendServer = new Server(
-    { name: 'playwright-mcp-dualhead', version: pkg.version },
-    { capabilities: { tools: { listChanged: true } } },
-  );
-
+  const frontendServers = new Set();
   const client = new Client(
     { name: 'playwright-mcp-dualhead-wrapper', version: pkg.version },
     { capabilities: {} },
   );
   client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-    await frontendServer.sendToolListChanged().catch(() => {});
+    for (const srv of frontendServers) {
+      await srv.sendToolListChanged().catch(() => {});
+    }
   });
   await client.connect(clientTransport);
 
   const credentialsEnabled = Boolean(resolvedCredentialsPath);
 
-  frontendServer.setRequestHandler(ListToolsRequestSchema, async () => {
-    const list = await client.listTools();
-    const tools = [...(list.tools || [])];
-    const extraTools = credentialsEnabled ? [AUTO_LOGIN_TOOL, HANDOFF_TOOL] : [HANDOFF_TOOL];
-    for (const extra of extraTools) {
-      if (!tools.some((t) => t.name === extra.name)) {
-        tools.push(extra);
+  const createFrontendServer = () => {
+    const frontendServer = new Server(
+      { name: 'playwright-mcp-dualhead', version: pkg.version },
+      { capabilities: { tools: { listChanged: true } } },
+    );
+    frontendServers.add(frontendServer);
+
+    frontendServer.setRequestHandler(ListToolsRequestSchema, async () => {
+      const list = await client.listTools();
+      const tools = [...(list.tools || [])];
+      const extraTools = credentialsEnabled ? [AUTO_LOGIN_TOOL, HANDOFF_TOOL] : [HANDOFF_TOOL];
+      for (const extra of extraTools) {
+        if (!tools.some((t) => t.name === extra.name)) {
+          tools.push(extra);
+        }
       }
-    }
-    return { tools };
-  });
+      return { tools };
+    });
 
-  frontendServer.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args = {} } = request.params;
+    frontendServer.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const { name, arguments: args = {} } = request.params;
 
-    if (name === HANDOFF_TOOL.name) {
-      const tracker = ensureTracker();
-      const activePage = tracker.getActivePage();
-      const targetUrl = args.url || activePage?.url();
-      if (!targetUrl || targetUrl === 'about:blank') {
-        return {
-          content: [
-            {
-              type: 'text',
-              text: '### Error\nNo URL specified and no active tab URL found. Pass `url` or navigate first.',
-            },
-          ],
-          isError: true,
-        };
-      }
-      return runHumanHandoff({
-        client,
-        page: activePage,
-        targetUrl,
-        userAgent,
-        storagePath: storageStatePath,
-        lang,
-        notify,
-        reasonMessage: '',
-        bannerReason: args.reason || msg.defaultHandoffReason,
-        waitTimeoutSeconds: args.waitTimeoutSeconds ?? defaultWaitTimeoutSeconds,
-        handoffMode: resolvedHandoffMode,
-        targetOverride: args.target,
-        remoteConfig,
-      });
-    }
-
-    if (name === AUTO_LOGIN_TOOL.name) {
-      if (!credentialsEnabled) {
-        return {
-          content: [
-            {
-              type: 'text',
-              text: '### Error\nAuto-login credentials integration is not enabled (start with --credentials-file <path>).',
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const tracker = ensureTracker();
-      const page = tracker.getActivePage();
-      if (!page) {
-        return {
-          content: [{ type: 'text', text: '### Error\nNo active browser tab. Navigate to a URL first.' }],
-          isError: true,
-        };
-      }
-
-      const entries = loadCredentialEntries(resolvedCredentialsPath);
-      const waitSec = args.waitTimeoutSeconds ?? defaultWaitTimeoutSeconds;
-      if (entries.length === 0) {
+      if (name === HANDOFF_TOOL.name) {
+        const tracker = ensureTracker();
+        const activePage = tracker.getActivePage();
+        const targetUrl = args.url || activePage?.url();
+        if (!targetUrl || targetUrl === 'about:blank') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: '### Error\nNo URL specified and no active tab URL found. Pass `url` or navigate first.',
+              },
+            ],
+            isError: true,
+          };
+        }
         return runHumanHandoff({
           client,
-          page,
-          targetUrl: page.url(),
+          page: activePage,
+          targetUrl,
           userAgent,
           storagePath: storageStatePath,
           lang,
           notify,
-          reasonMessage: 'No credentials found in the configured index file.',
-          bannerReason: msg.defaultLoginReason,
-          waitTimeoutSeconds: waitSec,
+          reasonMessage: '',
+          bannerReason: args.reason || msg.defaultHandoffReason,
+          waitTimeoutSeconds: args.waitTimeoutSeconds ?? defaultWaitTimeoutSeconds,
           handoffMode: resolvedHandoffMode,
+          targetOverride: args.target,
           remoteConfig,
         });
       }
 
-      const pick = args.pick || defaultPick;
-      const selection = selectCredentialEntry(entries, page.url(), args.id, pick);
-      if (!selection.ok) {
-        if (selection.reason === 'no_credentials') {
+      if (name === AUTO_LOGIN_TOOL.name) {
+        if (!credentialsEnabled) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: '### Error\nAuto-login credentials integration is not enabled (start with --credentials-file <path>).',
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        const tracker = ensureTracker();
+        const page = tracker.getActivePage();
+        if (!page) {
+          return {
+            content: [{ type: 'text', text: '### Error\nNo active browser tab. Navigate to a URL first.' }],
+            isError: true,
+          };
+        }
+
+        const entries = loadCredentialEntries(resolvedCredentialsPath);
+        const waitSec = args.waitTimeoutSeconds ?? defaultWaitTimeoutSeconds;
+        if (entries.length === 0) {
           return runHumanHandoff({
             client,
             page,
@@ -638,78 +623,113 @@ export async function startMcpServer(options = {}) {
             storagePath: storageStatePath,
             lang,
             notify,
-            reasonMessage: selection.error,
+            reasonMessage: 'No credentials found in the configured index file.',
             bannerReason: msg.defaultLoginReason,
             waitTimeoutSeconds: waitSec,
             handoffMode: resolvedHandoffMode,
             remoteConfig,
           });
         }
+
+        const pick = args.pick || defaultPick;
+        const selection = selectCredentialEntry(entries, page.url(), args.id, pick);
+        if (!selection.ok) {
+          if (selection.reason === 'no_credentials') {
+            return runHumanHandoff({
+              client,
+              page,
+              targetUrl: page.url(),
+              userAgent,
+              storagePath: storageStatePath,
+              lang,
+              notify,
+              reasonMessage: selection.error,
+              bannerReason: msg.defaultLoginReason,
+              waitTimeoutSeconds: waitSec,
+              handoffMode: resolvedHandoffMode,
+              remoteConfig,
+            });
+          }
+          return {
+            content: [{ type: 'text', text: `### Error\n${selection.error}` }],
+            isError: true,
+          };
+        }
+
+        let outcome;
+        try {
+          const providerContext = {
+            secrets,
+            secretsPath,
+            lang,
+            notify,
+            timeoutSeconds: waitSec,
+          };
+          outcome = await performAutoLogin(page, selection.entry, {
+            resolvePassword: (entry) => resolveEntryPassword(entry, providerContext),
+            resolveUsername: (entry) => resolveEntryUsername(entry, providerContext),
+          });
+        } catch (err) {
+          outcome = { ok: false, reason: 'error', message: `Auto-login failed: ${err.message}` };
+        }
+
+        if (!outcome.ok && (outcome.reason === 'challenge' || outcome.reason === 'manual_handoff')) {
+          return runHumanHandoff({
+            client,
+            page,
+            targetUrl: page.url(),
+            userAgent,
+            storagePath: storageStatePath,
+            lang,
+            notify,
+            reasonMessage: outcome.message,
+            bannerReason:
+              outcome.reason === 'manual_handoff' ? msg.defaultBwManualReason : msg.defaultChallengeReason,
+            waitTimeoutSeconds: waitSec,
+            handoffMode: resolvedHandoffMode,
+            remoteConfig,
+          });
+        }
+
+        if (outcome.ok && storageStatePath) {
+          await persistContextStorageState(page.context(), storageStatePath).catch(() => {});
+        }
+
+        const snapshotContent = await getSnapshotContent(client);
+        const header = outcome.ok ? `### Auto-login\n${outcome.message}` : `### Error\n${outcome.message}`;
         return {
-          content: [{ type: 'text', text: `### Error\n${selection.error}` }],
-          isError: true,
+          content: [{ type: 'text', text: header }, ...snapshotContent],
+          isError: !outcome.ok,
         };
       }
 
-      let outcome;
-      try {
-        const providerContext = {
-          secrets,
-          secretsPath,
-          lang,
-          notify,
-          timeoutSeconds: waitSec,
-        };
-        outcome = await performAutoLogin(page, selection.entry, {
-          resolvePassword: (entry) => resolveEntryPassword(entry, providerContext),
-          resolveUsername: (entry) => resolveEntryUsername(entry, providerContext),
-        });
-      } catch (err) {
-        outcome = { ok: false, reason: 'error', message: `Auto-login failed: ${err.message}` };
+      if (name === 'browser_tabs' && args?.action === 'select' && typeof args?.index === 'number') {
+        ensureTracker().selectIndex(args.index);
       }
+      return client.callTool({ name, arguments: args });
+    });
 
-      if (!outcome.ok && (outcome.reason === 'challenge' || outcome.reason === 'manual_handoff')) {
-        return runHumanHandoff({
-          client,
-          page,
-          targetUrl: page.url(),
-          userAgent,
-          storagePath: storageStatePath,
-          lang,
-          notify,
-          reasonMessage: outcome.message,
-          bannerReason:
-            outcome.reason === 'manual_handoff' ? msg.defaultBwManualReason : msg.defaultChallengeReason,
-          waitTimeoutSeconds: waitSec,
-          handoffMode: resolvedHandoffMode,
-          remoteConfig,
-        });
-      }
+    return frontendServer;
+  };
 
-      const snapshotContent = await getSnapshotContent(client);
-      const header = outcome.ok ? `### Auto-login\n${outcome.message}` : `### Error\n${outcome.message}`;
-      return {
-        content: [{ type: 'text', text: header }, ...snapshotContent],
-        isError: !outcome.ok,
-      };
-    }
-
-    if (name === 'browser_tabs' && args?.action === 'select' && typeof args?.index === 'number') {
-      ensureTracker().selectIndex(args.index);
-    }
-    return client.callTool({ name, arguments: args });
-  });
-
-  const stdioTransport = new StdioServerTransport();
-  frontendServer.onclose = async () => {
+  let closed = false;
+  const closeRuntime = async () => {
+    if (closed) return;
+    closed = true;
     const activeRemote = getRemoteHandoffState();
     if (activeRemote.active) {
       await activeRemote.session.handle.cancel().catch(() => {});
     }
+    for (const srv of [...frontendServers]) {
+      frontendServers.delete(srv);
+      await srv.close().catch(() => {});
+    }
+    const activePage = ensureTracker().getActivePage();
+    await client.callTool({ name: 'browser_close', arguments: {} }).catch(() => {});
+    await activePage?.context()?.browser()?.close?.().catch(() => {});
     await client.close().catch(() => {});
     await upstreamServer.close().catch(() => {});
   };
-  await frontendServer.connect(stdioTransport);
 
   if (credentialsEnabled && startupUnlock) {
     const startupEntries = loadCredentialEntries(resolvedCredentialsPath);
@@ -724,4 +744,219 @@ export async function startMcpServer(options = {}) {
       console.error(`[playwright-mcp-dualhead] Startup Bitwarden check failed: ${err.message}`);
     });
   }
+
+  return { createFrontendServer, removeFrontendServer: (srv) => frontendServers.delete(srv), closeRuntime };
+}
+
+function createApiKeyVerifier({ apiKey, apiKeyFile } = {}) {
+  let cachedMtimeMs = -1;
+  let cachedKeys = [];
+
+  const loadKeys = () => {
+    const keys = [];
+    if (apiKey && String(apiKey).trim()) {
+      keys.push(String(apiKey).trim());
+    }
+    if (apiKeyFile && fs.existsSync(apiKeyFile)) {
+      const stat = fs.statSync(apiKeyFile);
+      if (stat.mtimeMs !== cachedMtimeMs) {
+        cachedMtimeMs = stat.mtimeMs;
+        cachedKeys = fs
+          .readFileSync(apiKeyFile, 'utf8')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith('#'));
+      }
+      keys.push(...cachedKeys);
+    }
+    return keys;
+  };
+
+  const enabled = Boolean((apiKey && String(apiKey).trim()) || apiKeyFile);
+  const verify = (authHeader) => {
+    if (!enabled) return true;
+    const raw = String(authHeader || '').trim();
+    const match = raw.match(/^Bearer\s+(.+)$/i);
+    if (!match) return false;
+    const tokenBuf = Buffer.from(match[1].trim(), 'utf8');
+    const validKeys = loadKeys();
+    for (const candidate of validKeys) {
+      const candBuf = Buffer.from(candidate, 'utf8');
+      if (tokenBuf.length === candBuf.length && crypto.timingSafeEqual(tokenBuf, candBuf)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return { enabled, verify };
+}
+
+/**
+ * Start the playwright-mcp-dualhead MCP server over stdio.
+ */
+export async function startMcpServer(options = {}) {
+  const runtime = await createDualheadRuntime(options);
+  const frontendServer = runtime.createFrontendServer();
+  const stdioTransport = new StdioServerTransport();
+  frontendServer.onclose = async () => {
+    runtime.removeFrontendServer(frontendServer);
+    await runtime.closeRuntime();
+  };
+  await frontendServer.connect(stdioTransport);
+}
+
+/**
+ * Start a shared-browser Streamable HTTP MCP server.
+ * All MCP sessions (including clients that send DELETE /mcp after every tool call)
+ * share a single persistent headless Chromium runtime, tabs, cookies, and remote handoff state.
+ */
+export async function startHttpMcpServer(options = {}) {
+  const {
+    httpPort = 8789,
+    httpHost = '127.0.0.1',
+    httpPath = '/mcp',
+    healthEndpoint = '/healthz',
+    apiKey,
+    apiKeyFile,
+    sessionTimeoutMs = 1800000,
+  } = options;
+
+  const runtime = await createDualheadRuntime(options);
+  const auth = createApiKeyVerifier({ apiKey, apiKeyFile });
+  const sessions = new Map();
+
+  const cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [sid, entry] of sessions.entries()) {
+      if (now - entry.lastAccess > sessionTimeoutMs) {
+        sessions.delete(sid);
+        runtime.removeFrontendServer(entry.server);
+        void entry.transport.close().catch(() => {});
+        void entry.server.close().catch(() => {});
+      }
+    }
+  }, 60000);
+  cleanupTimer.unref?.();
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${httpHost}`);
+      if (req.method === 'GET' && reqUrl.pathname === healthEndpoint) {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('ok');
+        return;
+      }
+
+      if (reqUrl.pathname !== httpPath) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not Found' }));
+        return;
+      }
+
+      if (!auth.verify(req.headers.authorization)) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+
+      const rawSid = req.headers['mcp-session-id'];
+      const sid = Array.isArray(rawSid) ? rawSid[0] : rawSid;
+
+      if (sid) {
+        const entry = sessions.get(sid);
+        if (!entry) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              error: { code: -32001, message: 'Session not found' },
+              id: null,
+            }),
+          );
+          return;
+        }
+        entry.lastAccess = Date.now();
+        await entry.transport.handleRequest(req, res);
+        return;
+      }
+
+      if (req.method !== 'POST') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            error: { code: -32000, message: 'Bad Request: mcp-session-id header is required' },
+            id: null,
+          }),
+        );
+        return;
+      }
+
+      const frontendServer = runtime.createFrontendServer();
+      let registeredSid = null;
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => crypto.randomUUID(),
+        onsessioninitialized: (newSid) => {
+          registeredSid = newSid;
+          sessions.set(newSid, { server: frontendServer, transport, lastAccess: Date.now() });
+        },
+      });
+      let sessionClosed = false;
+      transport.onclose = () => {
+        if (sessionClosed) return;
+        sessionClosed = true;
+        const key = registeredSid || transport.sessionId;
+        if (key) sessions.delete(key);
+        runtime.removeFrontendServer(frontendServer);
+        void frontendServer.close().catch(() => {});
+      };
+
+      await frontendServer.connect(transport);
+      await transport.handleRequest(req, res);
+      if (!registeredSid && !transport.sessionId) {
+        runtime.removeFrontendServer(frontendServer);
+        await frontendServer.close().catch(() => {});
+      }
+    } catch (err) {
+      console.error(`[playwright-mcp-dualhead] HTTP MCP request error: ${err.message}`);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            error: { code: -32603, message: 'Internal server error' },
+            id: null,
+          }),
+        );
+      }
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(httpPort, httpHost, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : httpPort;
+  const endpointUrl = `http://${httpHost}:${actualPort}${httpPath}`;
+  console.error(`[playwright-mcp-dualhead] Shared-browser Streamable HTTP MCP listening on ${endpointUrl} (auth: ${auth.enabled ? 'Bearer' : 'none'})`);
+
+  const close = async () => {
+    clearInterval(cleanupTimer);
+    for (const [sid, entry] of [...sessions.entries()]) {
+      sessions.delete(sid);
+      await entry.transport.close().catch(() => {});
+      await entry.server.close().catch(() => {});
+    }
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    await runtime.closeRuntime();
+  };
+
+  return { port: actualPort, host: httpHost, url: endpointUrl, close };
 }
