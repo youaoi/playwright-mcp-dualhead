@@ -111,14 +111,16 @@ export function createWsFrameDecoder(onFrame) {
   };
 }
 
+function escapeHtml(s) {
+  return String(s || '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
 function buildRemoteUiHtml({ token, reason, lang, viewport }) {
   const msg = getMessages(lang);
-  const escapeHtml = (s) =>
-    String(s || '')
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;');
 
   return `<!doctype html>
 <html lang="${lang === 'ja' ? 'ja' : 'en'}">
@@ -450,8 +452,11 @@ export async function startRemoteHandoff({
       res.end(buildRemoteUiHtml({ token, reason: cleanReason, lang, viewport }));
       return;
     }
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
-    res.end('Not found or expired');
+    res.writeHead(404, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store, no-cache, must-revalidate',
+    });
+    res.end(`<!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>${escapeHtml(msg.remoteExpiredTitle)}</title></head><body style="font-family:-apple-system,sans-serif;background:#0b1020;color:#e5e7eb;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:24px;text-align:center;"><div><h2 style="margin:0 0 8px;">${escapeHtml(msg.remoteExpiredTitle)}</h2><p style="margin:0;color:#94a3b8;font-size:14px;">${escapeHtml(msg.remoteExpiredBody)}</p></div></body></html>`);
   });
 
   const cleanup = async ({ status, message }) => {

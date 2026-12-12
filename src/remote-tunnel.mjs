@@ -91,6 +91,14 @@ export function openPublicTunnel(localPort, { timeoutMs = 20000 } = {}) {
   });
 }
 
+export function encodeRfc2047Header(value) {
+  const clean = String(value || '').replace(/[\r\n]+/g, ' ').trim();
+  if (/^[\x20-\x7e]*$/.test(clean)) {
+    return clean;
+  }
+  return `=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?=`;
+}
+
 /**
  * Send a one-time handoff notification to ntfy, Discord, Slack, or generic JSON webhook.
  */
@@ -103,7 +111,7 @@ export async function sendWebhookNotification(webhookUrl, { title, message, url,
       method: 'POST',
       headers: {
         'content-type': 'text/plain; charset=utf-8',
-        Title: String(title || 'Playwright MCP Dualhead'),
+        Title: encodeRfc2047Header(title || 'Playwright MCP Dualhead'),
         ...(url ? { Click: String(url) } : {}),
       },
       body: String(message || url || reason || ''),

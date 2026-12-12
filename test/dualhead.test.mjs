@@ -27,7 +27,11 @@ import {
   scaleNormalizedPoint,
   startRemoteHandoff,
 } from '../src/remote-handoff.mjs';
-import { extractTryCloudflareUrl } from '../src/remote-tunnel.mjs';
+import {
+  encodeRfc2047Header,
+  extractTryCloudflareUrl,
+  sendWebhookNotification,
+} from '../src/remote-tunnel.mjs';
 import { resolveHandoffMode } from '../src/server.mjs';
 import { buildOnePasswordIndexEntries } from '../src/providers/1password.mjs';
 import {
@@ -723,4 +727,33 @@ test('startRemoteHandoff serves one-time UI, streams screencast, dispatches CDP 
   } finally {
     await handle.cancel().catch(() => {});
   }
+});
+
+test('sendWebhookNotification encodes non-ASCII ntfy Title headers using RFC 2047 without ByteString errors', async () => {
+  assert.equal(encodeRfc2047Header('ASCII Title'), 'ASCII Title');
+  const encoded = encodeRfc2047Header('Playwright MCP — リモート操作');
+  assert.match(encoded, /^=\?UTF-8\?B\?[A-Za-z0-9+/=]+\?=$/);
+
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    // Exercise Node's real Headers ByteString validation on the outgoing headers
+    const h = new Headers(init.headers);
+    calls.push({ url: String(url), title: h.get('title'), click: h.get('click'), body: init.body });
+    return new Response('ok', { status: 200 });
+  };
+  try {
+    await sendWebhookNotification('https://ntfy.sh/test-topic', {
+      title: 'Playwright MCP — リモート操作',
+      message: 'Body line\nhttps://example.com/s/abc',
+      url: 'https://example.com/s/abc',
+      reason: 'Login',
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].title, encoded);
+  assert.equal(calls[0].click, 'https://example.com/s/abc');
 });
