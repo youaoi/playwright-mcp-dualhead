@@ -68,8 +68,10 @@ Usage:
 
 Server options:
   --storage-state <path>     Load/save browser cookies & localStorage (loads if present, saves on handoff)
-  --credentials-file <path>  Enable browser_auto_login using password-free credential index JSON
+  --credentials-file <path>  Enable browser_auto_login & sync_credentials using credential index JSON
   --bitwarden-file <path>    Alias for --credentials-file (legacy compatibility)
+  --bitwarden-folder <name>  Default Bitwarden folder for sync_credentials and manual-login save
+  --1password-vault <name>   Default 1Password vault for sync_credentials
   --secrets <path>           Optional dotenv secrets file for @playwright/mcp redaction
   --output-dir <path>        Directory for snapshots/console outputs
   --user-agent <ua>          Explicit User-Agent string
@@ -305,6 +307,8 @@ async function main() {
     storageStatePath: flags['storage-state'] || process.env.PLAYWRIGHT_STORAGE_STATE,
     secretsPath: flags.secrets || process.env.PLAYWRIGHT_SECRETS_FILE || process.env.PLAYWRIGHT_MCP_SECRETS_FILE,
     credentialsPath,
+    bitwardenFolder: flags['bitwarden-folder'] || process.env.BITWARDEN_FOLDER_NAME,
+    onePasswordVault: flags['1password-vault'] || process.env.ONEPASSWORD_VAULT,
     outputDir: flags['output-dir'] || process.env.PLAYWRIGHT_OUTPUT_DIR,
     defaultPick,
     defaultWaitTimeoutSeconds: Number.isFinite(waitTimeout) ? waitTimeout : 20,

@@ -707,7 +707,9 @@ export async function saveCredentialToBitwardenAsync({
   const parsedUrl = new URL(url);
   const originUri = `${parsedUrl.protocol}//${parsedUrl.host}`;
   const meta = jsonOutPath ? readCredentialIndexMeta(jsonOutPath) : { folder: null };
-  const targetFolder = folderName || meta.folder || DEFAULT_BITWARDEN_FOLDER;
+  const envFolder = String(process.env.BITWARDEN_FOLDER_NAME || '').trim() || null;
+  const cleanFolder = String(folderName || '').trim() || null;
+  const targetFolder = cleanFolder || envFolder || meta.folder || DEFAULT_BITWARDEN_FOLDER;
   const displayName =
     name ||
     String(title || '')

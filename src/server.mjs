@@ -540,6 +540,8 @@ async function createDualheadRuntime(options = {}) {
     secretsPath,
     credentialsPath,
     bitwardenPath,
+    bitwardenFolder,
+    onePasswordVault,
     outputDir,
     defaultPick = 'newest',
     defaultWaitTimeoutSeconds = 20,
@@ -623,6 +625,7 @@ async function createDualheadRuntime(options = {}) {
           saveFn: (payload) =>
             saveCredentialToBitwardenAsync({
               ...payload,
+              folderName: bitwardenFolder,
               jsonOutPath: resolvedCredentialsPath,
               lang,
               notify,
@@ -710,8 +713,8 @@ async function createDualheadRuntime(options = {}) {
           const syncRes = await syncCredentialsIndex({
             jsonOutPath: resolvedCredentialsPath,
             provider: args.provider || 'auto',
-            folder: args.folder,
-            vault: args.vault,
+            folder: args.folder || bitwardenFolder,
+            vault: args.vault || onePasswordVault,
             lang,
             notify,
             timeoutSeconds: args.waitTimeoutSeconds ?? defaultWaitTimeoutSeconds,

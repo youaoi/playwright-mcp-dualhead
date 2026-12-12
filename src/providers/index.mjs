@@ -119,10 +119,12 @@ export async function syncCredentialsIndex({
 
   const results = [];
   const errors = [];
+  const envBwFolder = String(process.env.BITWARDEN_FOLDER_NAME || '').trim() || null;
+  const envOpVault = String(process.env.ONEPASSWORD_VAULT || '').trim() || null;
   for (const target of targets) {
     try {
       if (target === 'bitwarden') {
-        const folderName = folder || prevMeta.folder || DEFAULT_BITWARDEN_FOLDER;
+        const folderName = String(folder || '').trim() || envBwFolder || prevMeta.folder || DEFAULT_BITWARDEN_FOLDER;
         const res = await syncBitwardenFn({
           folderName,
           jsonOutPath,
@@ -134,8 +136,9 @@ export async function syncCredentialsIndex({
         });
         results.push(res);
       } else if (target === '1password') {
-        const useAll = Boolean(allVaults || (!vault && prevMeta.opScope === 'all'));
-        const vaultName = vault || prevMeta.opVault || DEFAULT_OP_VAULT;
+        const cleanVault = String(vault || '').trim() || envOpVault;
+        const useAll = Boolean(allVaults || (!cleanVault && prevMeta.opScope === 'all'));
+        const vaultName = cleanVault || prevMeta.opVault || DEFAULT_OP_VAULT;
         const res = await syncOnePasswordFn({
           vault: vaultName,
           allVaults: useAll,

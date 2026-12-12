@@ -80,6 +80,8 @@ MCP Client (stdio / Streamable HTTP --http-port)
   - Prompts via a native macOS hidden-password dialog (`osascript`) when Bitwarden is locked (storing only the temporary `BW_SESSION` token in macOS Keychain; disable startup checks with `--no-startup-unlock`).
   - Optional `--secrets <secrets.env>` provides `@playwright/mcp` redaction and hot-reloaded local `<PREFIX>_PASS` overrides.
 
+- **Folder / Vault Precedence**: Tool argument (`folder` / `vault`) → server CLI option (`--bitwarden-folder` / `--1password-vault`) → env var (`BITWARDEN_FOLDER_NAME` / `ONEPASSWORD_VAULT`) → previously synced value in `credentials.json` → default `For Playwright MCP`.
+
 ### 3. Shared-Browser Streamable HTTP Mode (`--http-port`)
 - Runs directly as a Bearer-authenticated Streamable HTTP MCP server without `supergateway` (supports hot-reloaded `--api-key-file` or `--api-key`).
 - Shares a **single persistent headless browser runtime** across all MCP sessions — keeping tabs, cookies, and active remote handoff links intact even for clients that reconnect or send `DELETE /mcp` after every tool call.
@@ -188,6 +190,8 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 | `--storage-state <path>` | Load/save browser cookies & `localStorage` (`chmod 600`) |
 | `--credentials-file <path>` | Enable `browser_auto_login` and `sync_credentials` using password-free credential index JSON |
 | `--bitwarden-file <path>` | Legacy alias for `--credentials-file` |
+| `--bitwarden-folder <name>` | Default Bitwarden folder for `sync_credentials` and manual-login Bitwarden save |
+| `--1password-vault <name>` | Default 1Password vault for `sync_credentials` |
 | `--secrets <path>` | Optional dotenv secrets file (`secrets.env`) for `@playwright/mcp` redaction and local password overrides |
 | `--output-dir <path>` | Directory for snapshots and console logs |
 | `--user-agent <ua>` | Explicit browser `User-Agent` string |
@@ -227,8 +231,8 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 | `PLAYWRIGHT_REMOTE_PORT` / `PLAYWRIGHT_REMOTE_BIND` / `PLAYWRIGHT_REMOTE_TTL_SECONDS` | Remote handoff bind port, host, and TTL (`60–900`) |
 | `PLAYWRIGHT_NOTIFY_WEBHOOK` | Default `--notify-webhook` URL |
 | `PLAYWRIGHT_NO_STARTUP_UNLOCK` | Set to `1` to disable startup Bitwarden unlock prompt |
-| `BITWARDEN_FOLDER_NAME` / `BW_BIN` / `BW_SESSION` | Bitwarden folder scope, binary override, and session token |
-| `ONEPASSWORD_VAULT` / `OP_BIN` / `OP_SERVICE_ACCOUNT_TOKEN` | 1Password vault scope, binary override, and Service Account token |
+| `BITWARDEN_FOLDER_NAME` / `BW_BIN` / `BW_SESSION` | Bitwarden folder scope (default for `sync-bitwarden`, `sync_credentials`, and manual save), binary override, and session token |
+| `ONEPASSWORD_VAULT` / `OP_BIN` / `OP_SERVICE_ACCOUNT_TOKEN` | 1Password vault scope (default for `sync-1password` and `sync_credentials`), binary override, and Service Account token |
 
 ---
 

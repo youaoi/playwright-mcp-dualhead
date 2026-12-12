@@ -81,6 +81,8 @@ MCP クライアント (stdio / Streamable HTTP --http-port)
   - Bitwarden 未解錠時は macOS 隠しパスワードダイアログ（`osascript`）で解錠し、一時セッションキー `BW_SESSION` のみ macOS Keychain へ保存します（`--no-startup-unlock` で起動時確認を無効化可）。
   - `--secrets <secrets.env>` に `<PREFIX>_PASS` を置いた場合はローカル上書き＆赤塗り（Redaction）が優先されます。
 
+- フォルダ／Vault 名の解決順: ツール引数（`folder` / `vault`） → サーバーオプション（`--bitwarden-folder` / `--1password-vault`） → 環境変数（`BITWARDEN_FOLDER_NAME` / `ONEPASSWORD_VAULT`） → `credentials.json` に記録された前回値 → 既定値 `For Playwright MCP`。
+
 ### 3. 共有ブラウザ Streamable HTTP モード（`--http-port`）
 - `supergateway` なしで Bearer 認証付きの Streamable HTTP MCP サーバーを直接起動できます（`--api-key` / `--api-key-file` のホットリロード対応）。
 - すべての MCP セッションが単一の常駐ヘッドレスブラウザを共有するため、ツール呼び出しごとに `DELETE /mcp` で切断・再接続する外部クライアント（Grok 等）でもタブ・Cookie・リモート Handoff 状態が維持されます。
@@ -189,6 +191,8 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 | `--storage-state <path>` | Cookie と `localStorage` の読込／保存先（`chmod 600`） |
 | `--credentials-file <path>` | パスワード非保存のインデックス JSON を指定して `browser_auto_login` / `sync_credentials` を有効化 |
 | `--bitwarden-file <path>` | `--credentials-file` の後方互換エイリアス |
+| `--bitwarden-folder <name>` | サーバー稼働中の `sync_credentials`・手動ログイン保存先となる既定 Bitwarden フォルダ名 |
+| `--1password-vault <name>` | サーバー稼働中の `sync_credentials` 対象となる既定 1Password Vault 名 |
 | `--secrets <path>` | 任意の dotenv ファイル（`@playwright/mcp` の赤塗りおよびローカル上書き用） |
 | `--output-dir <path>` | スナップショットやコンソールログの出力先 |
 | `--user-agent <ua>` | 明示的な `User-Agent` 文字列 |
@@ -228,8 +232,8 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 | `PLAYWRIGHT_REMOTE_PORT` / `PLAYWRIGHT_REMOTE_BIND` / `PLAYWRIGHT_REMOTE_TTL_SECONDS` | リモート HTTP バインドポート・アドレス・有効秒数（`60〜900`） |
 | `PLAYWRIGHT_NOTIFY_WEBHOOK` | `--notify-webhook` の既定 URL |
 | `PLAYWRIGHT_NO_STARTUP_UNLOCK` | `1` にすると起動時 Bitwarden アンロック確認をスキップ |
-| `BITWARDEN_FOLDER_NAME` / `BW_BIN` / `BW_SESSION` | Bitwarden 対象フォルダ・バイナリパス・セッションキー |
-| `ONEPASSWORD_VAULT` / `OP_BIN` / `OP_SERVICE_ACCOUNT_TOKEN` | 1Password 対象 Vault・バイナリパス・Service Account トークン |
+| `BITWARDEN_FOLDER_NAME` / `BW_BIN` / `BW_SESSION` | Bitwarden 対象フォルダ（`sync-bitwarden`・`sync_credentials`・手動保存の既定値）・バイナリパス・セッションキー |
+| `ONEPASSWORD_VAULT` / `OP_BIN` / `OP_SERVICE_ACCOUNT_TOKEN` | 1Password 対象 Vault（`sync-1password`・`sync_credentials` の既定値）・バイナリパス・Service Account トークン |
 
 ---
 

@@ -6,6 +6,16 @@
 
 ---
 
+## v0.5.1 (2026-12-12)
+
+### 改善
+- **サーバー起動時の Bitwarden フォルダ／1Password Vault 指定に対応**
+  - `serve` オプションに `--bitwarden-folder <name>` と `--1password-vault <name>` を追加しました。
+  - 環境変数 `BITWARDEN_FOLDER_NAME` / `ONEPASSWORD_VAULT` を、サーバー稼働中の `sync_credentials` および手動ログインからの Bitwarden 保存でも既定値として参照するようにしました。
+  - 解決順を「ツール引数 → サーバーオプション → 環境変数 → `credentials.json` の前回値 → 既定値 `For Playwright MCP`」に統一しました。
+
+---
+
 ## v0.5.0 (2026-12-12)
 
 ### 新機能

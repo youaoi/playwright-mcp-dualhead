@@ -980,6 +980,52 @@ test('resolveSyncTargets and syncCredentialsIndex refresh metadata and report ad
     assert.equal(res.totalEntries, 2);
     assert.deepEqual(res.addedHosts, ['crowdworks.jp']);
     assert.deepEqual(res.removedHosts, []);
+
+    // Env var overrides stored index metadata; explicit argument overrides env var
+    const origBwEnv = process.env.BITWARDEN_FOLDER_NAME;
+    const origOpEnv = process.env.ONEPASSWORD_VAULT;
+    process.env.BITWARDEN_FOLDER_NAME = 'Env Bitwarden Folder';
+    process.env.ONEPASSWORD_VAULT = 'Env 1P Vault';
+    try {
+      let bwEnvSeen = null;
+      await syncCredentialsIndex({
+        jsonOutPath: indexPath,
+        provider: 'bitwarden',
+        syncBitwardenFn: async ({ folderName }) => {
+          bwEnvSeen = folderName;
+          return { provider: 'bitwarden', scope: folderName, syncedCount: 1, totalEntries: 2, hosts: [] };
+        },
+      });
+      assert.equal(bwEnvSeen, 'Env Bitwarden Folder');
+
+      let bwExplicitSeen = null;
+      await syncCredentialsIndex({
+        jsonOutPath: indexPath,
+        provider: 'bitwarden',
+        folder: 'Explicit Folder',
+        syncBitwardenFn: async ({ folderName }) => {
+          bwExplicitSeen = folderName;
+          return { provider: 'bitwarden', scope: folderName, syncedCount: 1, totalEntries: 2, hosts: [] };
+        },
+      });
+      assert.equal(bwExplicitSeen, 'Explicit Folder');
+
+      let opEnvSeen = null;
+      await syncCredentialsIndex({
+        jsonOutPath: indexPath,
+        provider: '1password',
+        syncOnePasswordFn: async ({ vault }) => {
+          opEnvSeen = vault;
+          return { provider: '1password', scope: vault, syncedCount: 1, totalEntries: 2, hosts: [] };
+        },
+      });
+      assert.equal(opEnvSeen, 'Env 1P Vault');
+    } finally {
+      if (origBwEnv === undefined) delete process.env.BITWARDEN_FOLDER_NAME;
+      else process.env.BITWARDEN_FOLDER_NAME = origBwEnv;
+      if (origOpEnv === undefined) delete process.env.ONEPASSWORD_VAULT;
+      else process.env.ONEPASSWORD_VAULT = origOpEnv;
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
