@@ -1,22 +1,24 @@
 # playwright-mcp-dualhead
 
-[English](README.md) | [日本語](README.ja.md)
+[English](README.md) | [日本語](README.ja.md) | [Changelog (JA)](CHANGELOG.md)
 
 ![playwright-mcp-dualhead](./assets/cover.jpg)
 
-A smart wrapper around [`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) that runs **headless by default** for speed and stability, and dynamically hands off browser control whenever human intervention is needed — either to a **visible local desktop window (`headed`)** or to your **phone / remote browser via CDP Screencast** (with **Tailscale Serve** / **Cloudflare Tunnel** and **ntfy / Discord / Slack** push notifications) — then seamlessly syncs cookies and `localStorage` back to the headless session.
+A smart wrapper around [`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) that runs **headless by default** for speed and stability, and dynamically hands off browser control whenever human intervention is needed — either to a **visible local desktop window (`headed`)** or to your **phone / remote browser via CDP Screencast** — then seamlessly syncs cookies and `localStorage` back to the headless session.
 
-Optionally provides **zero-plaintext, on-demand auto-login** (`browser_auto_login`) backed by **Bitwarden (`bw`)** and **1Password (`op`)**.
+Supports **Tailscale Serve** / **Cloudflare Tunnel** exposure, **ntfy / Discord / Slack** push notifications, **Bitwarden & 1Password** integration (zero-plaintext on-demand auto-login, on-demand MCP re-sync, and manual-login Bitwarden save/overwrite UI), and a **native shared-browser Streamable HTTP mode**.
+
+> Quick links: [Demos](#demos) · [Architecture & Features](#architecture--features) · [Quick Start](#installation--quick-start) · [CLI Reference](#cli-reference) · [MCP Tools](#mcp-tools-added) · [Security](#security-notes) · [Changelog (JA)](CHANGELOG.md)
 
 ---
 
 ## Demos
 
-### 1. Remote / Mobile Handoff (`v0.3`) — CDP Screencast + Push Notification
+### 1. Remote / Mobile Handoff — CDP Screencast + Push Notification
 
 ![playwright-mcp-dualhead remote mobile demo](./assets/demo-remote.gif)
 
-*Real execution: `browser_navigate` hits a 2FA OTP gate → `handoff_to_human` starts CDP `Page.startScreencast` + one-time URL (`/s/<token>`) and sends an **ntfy** push notification → user taps OTP & clicks **Verify** on mobile → clicks **Done & Close** → authenticated session syncs straight back to headless.*
+*Real execution: `browser_navigate` hits a 2FA OTP gate → `handoff_to_human` starts CDP `Page.startScreencast` + one-time URL (`/s/<token>`) and sends an **ntfy** push notification → user completes verification on mobile → taps **Done & Close** → authenticated session syncs straight back to headless.*
 
 ### 2. Local Desktop Handoff & Credential Auto-Login
 
@@ -26,95 +28,78 @@ Optionally provides **zero-plaintext, on-demand auto-login** (`browser_auto_logi
 
 ---
 
-## Why Dualhead?
-
-Pure headless browser automation breaks as soon as a website presents a passkey prompt, 2FA/OTP check, Turnstile/reCAPTCHA challenge, or complex SSO login. Conversely, running permanently in headed mode clutters your desktop and breaks when screens are locked.
-
-`playwright-mcp-dualhead` solves both:
-- **Headless first**: Runs silently with zero window clutter and auto-updated stable Chrome `User-Agent`.
-- **On-demand Human Handoff (`handoff_to_human`)**: Carries live session cookies & `localStorage` into a visible Chromium window (`960×620`) with an inline **"Done & Close"** floating bar and macOS desktop notifications, or issues a one-time **CDP Screencast** URL for phones/other machines (supporting simultaneous local + remote first-touch-wins in `--handoff-mode auto`), then syncs the updated session straight back to headless.
-- **On-demand Credential Auto-Login (`browser_auto_login`)**: Stores **no plaintext passwords on disk** (`credentials.json` holds metadata only). Fetches passwords in memory right before filling the form — supporting Bitwarden, 1Password, or optional `secrets.env` overrides.
-
----
-
-## Architecture Flow
+## Architecture & Features
 
 ```text
-MCP Client ──▶ playwright-mcp-dualhead (Headless @playwright/mcp)
-                    │
-                    ├──▶ browser_auto_login
-                    │       ├─ Check login form & CAPTCHA first
-                    │       ├─ Resolve password (entry.password → secrets.env → op / bw CLI)
-                    │       ├─ If Bitwarden locked on macOS: native hidden-password dialog
-                    │       └─ On CAPTCHA / missing entry / "Manual Login" ──▶ handoff_to_human
-                    │
-                    └──▶ handoff_to_human (--handoff-mode auto | local | remote)
-                            ├─ Local GUI (desktop unlocked): 960×620 Chromium window + floating Done banner
-                            ├─ First-Touch Race (auto): runs Local GUI & Remote URL in parallel; first touch cancels the other
-                            └─ Remote Mobile / Web:
-                                 ├─ Ephemeral HTTP + RFC 6455 WebSocket (/s/<24B-token>, TTL 60–900s)
-                                 ├─ Live CDP Page.startScreencast + Page.captureScreenshot + Input forwarding
-                                 ├─ Exposure: Tailscale Serve (--remote-url, tailnet-only HTTPS) or Cloudflare Quick Tunnel (--remote-tunnel cloudflare via cloudflared)
-                                 └─ Push Notification (--notify-webhook):
-                                      ├─ ntfy (ntfy.sh / self-hosted ?format=ntfy, Click header tap-to-open, RFC 2047 UTF-8 Title)
-                                      ├─ Discord (Incoming Webhook markdown payload)
-                                      └─ Slack / Generic JSON POST ({ title, message, url, reason })
+MCP Client (stdio / Streamable HTTP --http-port)
+  └──▶ playwright-mcp-dualhead (Shared Headless @playwright/mcp + initialize.instructions)
+         ├──▶ sync_credentials
+         │       └─ Async metadata-only re-sync from Bitwarden / 1Password (zero plaintext passwords)
+         │
+         ├──▶ browser_auto_login
+         │       ├─ Check login form & CAPTCHA first
+         │       ├─ Resolve password (entry.password → secrets.env → op / bw CLI in memory)
+         │       ├─ If Bitwarden locked on macOS: native hidden-password dialog
+         │       ├─ Persist --storage-state automatically on success
+         │       └─ On CAPTCHA / missing entry / "Manual Login" ──▶ handoff_to_human
+         │
+         └──▶ handoff_to_human (--handoff-mode auto | local | remote)
+                 ├─ Local GUI (unlocked): 960×620 Chromium window + Done / Save-to-Bitwarden bar
+                 ├─ First-Touch Race (auto): runs Local GUI & Remote URL in parallel; first touch wins
+                 ├─ Manual-Login Save UI: Save to Bitwarden (blue) or Overwrite warning button (amber)
+                 └─ Remote Mobile / Web:
+                      ├─ Ephemeral HTTP + RFC 6455 WebSocket (/s/<24B-token>, TTL 60–900s)
+                      ├─ CDP Page.startScreencast + Emulation.setDeviceMetricsOverride (mobile-fit)
+                      ├─ Exposure: Tailscale Serve (--remote-url) or Cloudflare Quick Tunnel (cloudflared)
+                      └─ Push Notification (--notify-webhook): ntfy (Click tap-to-open, RFC 2047 UTF-8) / Discord / Slack / JSON
 ```
 
----
+### 1. Local Desktop & Mobile Remote Handoff (`handoff_to_human`)
+- **Headless first, human on demand**: Carries live headless cookies & `localStorage` into a visible session and syncs authenticated state back to `--storage-state` and the live headless tab on completion.
+- **First-Touch Wins (`--handoff-mode auto`)**: When `--remote-url` or `--remote-tunnel` is configured and the desktop is unlocked, starts both the local `960×620` GUI window and the one-time remote link simultaneously, cancelling the loser on first interaction. When locked or away, falls back cleanly to remote-only.
+- **Mobile-Optimized Remote Screencast**:
+  - Issues an ephemeral 24-byte random one-time URL (`/s/<token>`, TTL `60–900`s, single-client lock rejecting a 2nd connection with WebSocket close `4001`).
+  - Uses CDP `Emulation.setDeviceMetricsOverride` (`mobile: true`) to bypass macOS Chrome's `500px` minimum window width, delivering edge-to-edge mobile layout with exact tap coordinates and restoring the desktop viewport on finish (with a one-tap **PC View / Mobile View** toggle).
+  - Includes tap ripple feedback, active field focus badge, password input masking with `👁` toggle, `Tab` / `Enter` / `⌫` / `↻` controls, and keyboard-resize protection on iOS.
+- **Push Notifications (`--notify-webhook`)**:
+  - **ntfy** (`ntfy.sh` or self-hosted `?format=ntfy`): Sends an RFC 2047 UTF-8 `Title` header and `Click: <URL>` header so tapping a lock-screen notification opens the browser directly.
+  - **Discord / Slack / Generic Webhooks**: Posts service-formatted payloads or `{ title, message, url, reason }` JSON.
+- *Limitation*: Remote CDP Screencast cannot interact with host-local OS hardware WebAuthn Passkeys or scan QR codes against the same phone's screen (use `target: "local"` for hardware passkeys).
 
-## Features
+### 2. Bitwarden & 1Password Integration (Auto-Login, Sync & Manual Save)
+- **Zero-Plaintext On-Demand Auto-Login (`browser_auto_login`)**:
+  - Enabled when `--credentials-file <path>` is configured. Stores **metadata only** (`provider`, `itemId`, `vault`, `secretPrefix`, `idAlias`, `name`, `hosts`, `username`, timestamps) in `credentials.json` — no plaintext passwords on disk. Bitwarden and 1Password merge cleanly in one index file.
+  - Supports 1-step and 2-step login forms, checks for CAPTCHAs before fetching a password, persists `storageState` on success, and selects among multiple accounts via `id` (`MCP_KEY` alias, item name, username/email) or `--pick newest|oldest`.
+- **On-Demand Index Re-Sync (`sync_credentials`)**:
+  - Refreshes the password-free credential index asynchronously from Bitwarden / 1Password directly from any MCP client right after you add or update an account, returning only counts and newly added hostnames.
+- **Save / Overwrite to Bitwarden from Manual Login**:
+  - During both local GUI and mobile remote handoff, transiently captures login ID/email and password in Node.js memory only (supporting 2-step logins and automatically excluding OTP/2FA fields) and shows a one-click save button on the completion bar.
+  - Displays a blue **Save to Bitwarden & Done** button for new entries, or an amber warning **Overwrite Bitwarden & Done** button when an existing Bitwarden item matches the same host & username.
+  - Writes via `bw create item` / `bw edit item` over `stdin` (preserving existing notes, TOTP, and custom fields on overwrite) and immediately refreshes the local index so `browser_auto_login` works on the next visit.
+- **Native macOS Bitwarden Unlock & `secrets.env` Overrides**:
+  - Prompts via a native macOS hidden-password dialog (`osascript`) when Bitwarden is locked (storing only the temporary `BW_SESSION` token in macOS Keychain; disable startup checks with `--no-startup-unlock`).
+  - Optional `--secrets <secrets.env>` provides `@playwright/mcp` redaction and hot-reloaded local `<PREFIX>_PASS` overrides.
 
-- **Headless by Default, Headed on Demand (`handoff_to_human`)**
-  - Transfers live headless cookies & `localStorage` into a visible Chromium window.
-  - Checks host GUI availability before opening a window (macOS screen lock via `ioreg`, Linux `DISPLAY`/`WAYLAND_DISPLAY`).
-  - Displays a floating banner with a **Done & Close** button and triggers OS desktop notifications (macOS).
-  - Smart inactivity handling (`waitTimeoutSeconds`: `5–45`, default `20`):
-    - No interaction within timeout → automatically closes window and returns an error.
-    - User activity detected → leaves window open for completion and tells the AI to check back.
-    - Completed & closed within timeout → persists cookies/`localStorage` (`--storage-state` if configured) and reloads the headless page immediately.
-- **Remote / Mobile Handoff via CDP Screencast (`--handoff-mode auto|remote|local`)**
-  - When away from your Mac or when your desktop screen is locked, `handoff_to_human` exposes an ephemeral one-time URL (`/s/<random-token>`) streaming the live headless page via `Page.startScreencast` over a zero-dependency WebSocket UI (supports tap-to-click, scroll, text input, Enter/Backspace/Reload, and **Done & Close**).
-  - **Transport options**: pair with your own HTTPS reverse proxy / **Tailscale Serve** (`--remote-url https://<dns>:8444`, tailnet-private HTTPS/WSS) or an ephemeral **Cloudflare Quick Tunnel** (`--remote-tunnel cloudflare`, spawns `cloudflared tunnel --url` on demand).
-  - **Push Notification Architecture (`--notify-webhook`)**:
-    - **ntfy** (`https://ntfy.sh/<secret-topic>` or self-hosted `?format=ntfy`): Sends an RFC 2047 UTF-8 `Title` header (preventing non-ASCII `fetch` header errors) and a `Click: <one-time URL>` header so tapping the lock-screen notification opens the browser directly.
-    - **Discord** (`discord.com/api/webhooks/...`): Posts formatted markdown (`**title**\nmessage` with clickable URL).
-    - **Slack** (`hooks.slack.com/services/...`) & **Generic Webhooks**: Sends `{ title, message, url, reason, text, content }` JSON.
-    - Combining **Tailscale Serve (`tailnet only`) + secret ntfy topic + 24-byte random one-time token + single-client lock (WS close `4001`)** ensures that even if a notification URL were leaked, external devices outside your Tailnet cannot connect.
-  - **Auto-Responsive Mobile Viewport**: Automatically resizes the headless page viewport to fit the phone's screen while active (rendering mobile layouts cleanly without tiny desktop text) and restores the original desktop viewport upon completion, with a one-tap **PC View / Mobile View** toggle.
-  - **First-Touch Wins (`--handoff-mode auto`)**: When `--remote-url` or `--remote-tunnel` is configured and the desktop GUI is unlocked, `handoff_to_human` launches both the local window and the remote URL simultaneously and cancels the loser on first interaction. If the local window times out unattended, the remote link stays active for its full TTL (`60–900`s, default `300`s).
-  - *Limitation*: Remote CDP Screencast cannot interact with host-local OS security keys / WebAuthn Passkeys or scan QR codes requiring the device camera against the phone's own screen (use `target: "local"` for hardware passkeys).
-- **Zero-Plaintext On-Demand Auto-Login (`browser_auto_login`)**
-  - Only exposed when `--credentials-file <path>` (or legacy `--bitwarden-file <path>`) is provided.
-  - Syncs **metadata only** (`provider`, `itemId`, `vault`, `secretPrefix`, `idAlias`, `name`, `hosts`, `username`, timestamps) to `credentials.json`. No passwords are written to `credentials.json` or `secrets.env`.
-  - Supports **Bitwarden** and **1Password** side by side in a single merged index file (`sync-bitwarden`, `sync-1password`).
-  - Checks for CAPTCHAs and inspects 1-step / 2-step login forms **before** fetching a password (so 1Password Touch ID / Bitwarden unlock isn't triggered unnecessarily).
-  - Supports multi-account selection by `id` (`MCP_KEY` alias, item name, full email/username, or email local-part) or `--pick newest|oldest` (default: `newest`).
-- **Native macOS Bitwarden Session Unlock**
-  - **On MCP startup**: Non-blocking background check prompts via a native macOS hidden-password dialog (`osascript`) if Bitwarden entries exist without an active session (disable with `--no-startup-unlock`).
-  - **During `browser_auto_login`**: Automatically prompts to unlock if a session expired or was locked, or lets you click **Manual Login** to jump straight to `handoff_to_human`.
-  - **Keychain-only session persistence**: Stores only the temporary `BW_SESSION` token in macOS Keychain (`playwright-mcp-dualhead-bw-session`) — never the master password.
-- **Optional `secrets.env` Override & Redaction**
-  - If you explicitly save `<SECRET_PREFIX>_PASS` (or `<HOST>_PASS` / `<SECRET_PREFIX>_PASSWORD`) in `--secrets <secrets.env>`, `browser_auto_login` prioritizes it before calling `op`/`bw` and hot-reloads file changes via `mtime`.
-- **Auto-Updated Stable Chrome User-Agent**
-  - Queries Chrome version metadata on startup and sets a matching User-Agent (with offline fallback and `--no-auto-ua`).
+### 3. Shared-Browser Streamable HTTP Mode (`--http-port`)
+- Runs directly as a Bearer-authenticated Streamable HTTP MCP server without `supergateway` (supports hot-reloaded `--api-key-file` or `--api-key`).
+- Shares a **single persistent headless browser runtime** across all MCP sessions — keeping tabs, cookies, and active remote handoff links intact even for clients that reconnect or send `DELETE /mcp` after every tool call.
+- Exposes MCP `initialize.instructions` and explicit assistant guidance on handoff responses so external LLM clients follow the workflow reliably without polling loops.
+- Auto-updates to the latest stable Chrome `User-Agent` on startup (disable with `--no-auto-ua`).
 
 ---
 
 ## Requirements
 
 - **Node.js** `>= 20`
-- Optional for `browser_auto_login`:
+- Optional for credential integration:
   - **Bitwarden**: [Bitwarden CLI (`bw`)](https://bitwarden.com/help/cli/)
-  - **1Password**: [1Password CLI (`op`)](https://developer.1password.com/docs/cli/) with Desktop App Touch ID integration or a Service Account token
+  - **1Password**: [1Password CLI (`op`)](https://developer.1password.com/docs/cli/) (Desktop App Touch ID integration or Service Account token)
 
 ---
 
 ## Installation & Quick Start
 
-### 1. Basic Usage (Core Dualhead Mode)
-
-Add to any MCP client (`Claude Desktop`, `Cursor`, `T3 Code`, etc.):
+### 1. Basic Usage (stdio MCP)
 
 ```json
 {
@@ -132,37 +117,22 @@ Add to any MCP client (`Claude Desktop`, `Cursor`, `T3 Code`, etc.):
 }
 ```
 
-Or install locally/globally:
+### 2. Optional 1Password / Bitwarden Initial Sync (Zero Passwords on Disk)
+
+Create a dedicated vault/folder (recommended default: `For Playwright MCP`) and sync metadata only:
 
 ```bash
-npm install -g playwright-mcp-dualhead
-```
-
-### 2. Optional 1Password Integration (Zero Passwords on Disk)
-
-Create a dedicated vault (recommended default name: `For Playwright MCP`) and sync metadata only:
-
-```bash
+# 1Password (never passes --reveal during sync)
 npx playwright-mcp-dualhead sync-1password --vault "For Playwright MCP"
-```
 
-- Uses `op item get - --format json` **without `--reveal`**, so passwords are never retrieved during sync.
-- At login time, `browser_auto_login` runs `op item get <id> --format json --reveal` in memory using macOS 1Password Touch ID integration, `OP_SERVICE_ACCOUNT_TOKEN`, or a token saved in macOS Keychain (`set-1password-token`).
-
-### 3. Optional Bitwarden Integration (Zero Passwords on Disk)
-
-Create a dedicated folder (recommended default name: `For Playwright MCP`), log in, and sync:
-
-```bash
+# Bitwarden (stores only temporary BW_SESSION in macOS Keychain)
 bw login
 npx playwright-mcp-dualhead sync-bitwarden --folder "For Playwright MCP"
 ```
 
-- Stores only the temporary `BW_SESSION` key in macOS Keychain (never your master password).
-- Use `unlock-bitwarden` / `lock-bitwarden` anytime to manage the Keychain session.
-- Both 1Password and Bitwarden entries merge cleanly into `~/.config/playwright-mcp-dualhead/credentials.json` unless `--no-merge` is passed.
+Both providers merge into `~/.config/playwright-mcp-dualhead/credentials.json` unless `--no-merge` is passed. Afterward, you can also refresh anytime via the `sync_credentials` MCP tool.
 
-### 4. Start Server with Auto-Login Enabled
+### 3. Start with Auto-Login Enabled (stdio)
 
 ```bash
 npx playwright-mcp-dualhead \
@@ -171,24 +141,27 @@ npx playwright-mcp-dualhead \
   --secrets ~/.config/playwright-mcp-dualhead/secrets.env
 ```
 
-### 5. Seed Login Cookies Interactively (`save-storage`)
-
-```bash
-npx playwright-mcp-dualhead save-storage https://example.com \
-  --storage-state ~/.config/playwright-mcp-dualhead/storage.json
-```
-
-### 6. Native Shared-Browser Streamable HTTP Mode (`--http-port`)
-
-Run directly as a Streamable HTTP MCP server with Bearer auth and a **single persistent browser runtime shared across MCP sessions** — so even clients that reconnect or send `DELETE /mcp` after every tool call keep open tabs, cookies, and active remote handoff links intact:
+### 4. Shared-Browser Streamable HTTP + Remote Mobile Handoff
 
 ```bash
 npx -y playwright-mcp-dualhead \
   --http-port 8789 \
   --http-host 127.0.0.1 \
-  --api-key "your-secret-token" \
+  --api-key-file ~/.config/playwright-mcp-dualhead/api-keys \
   --storage-state ~/.config/playwright-mcp-dualhead/storage.json \
-  --credentials-file ~/.config/playwright-mcp-dualhead/credentials.json
+  --credentials-file ~/.config/playwright-mcp-dualhead/credentials.json \
+  --handoff-mode auto \
+  --remote-url https://your-host.ts.net:8444 \
+  --remote-port 8790 \
+  --remote-ttl 900 \
+  --notify-webhook https://ntfy.sh/your-secret-topic
+```
+
+### 5. Seed Login Cookies Interactively (`save-storage`)
+
+```bash
+npx playwright-mcp-dualhead save-storage https://example.com \
+  --storage-state ~/.config/playwright-mcp-dualhead/storage.json
 ```
 
 ---
@@ -199,8 +172,8 @@ npx -y playwright-mcp-dualhead \
 
 | Command | Description |
 | --- | --- |
-| `serve` *(default)* | Start the MCP stdio server |
-| `sync-1password` | Sync password-free Login metadata from 1Password (`--vault <name>` or `--all-vaults`, `--json-out <path>`, `--no-merge`) |
+| `serve` *(default)* | Start the stdio or Streamable HTTP (`--http-port`) MCP server |
+| `sync-1password` | Sync password-free Login metadata from 1Password (`--vault <name>` / `--all-vaults`, `--json-out <path>`, `--no-merge`) |
 | `sync-bitwarden` | Sync password-free Login metadata from Bitwarden (`--folder <name>`, `--json-out <path>`, `--no-merge`, `--no-keychain`, `--write-secrets-env --out <path>`) |
 | `unlock-bitwarden` | Unlock Bitwarden interactively and store temporary `BW_SESSION` in macOS Keychain |
 | `lock-bitwarden` | Lock Bitwarden CLI and remove `BW_SESSION` from macOS Keychain |
@@ -213,7 +186,7 @@ npx -y playwright-mcp-dualhead \
 | Option | Description |
 | --- | --- |
 | `--storage-state <path>` | Load/save browser cookies & `localStorage` (`chmod 600`) |
-| `--credentials-file <path>` | Enable `browser_auto_login` using password-free credential index JSON |
+| `--credentials-file <path>` | Enable `browser_auto_login` and `sync_credentials` using password-free credential index JSON |
 | `--bitwarden-file <path>` | Legacy alias for `--credentials-file` |
 | `--secrets <path>` | Optional dotenv secrets file (`secrets.env`) for `@playwright/mcp` redaction and local password overrides |
 | `--output-dir <path>` | Directory for snapshots and console logs |
@@ -238,9 +211,7 @@ npx -y playwright-mcp-dualhead \
 | `--no-notify` | Disable OS desktop notifications |
 | `--no-startup-unlock` | Disable automatic Bitwarden unlock dialog on MCP startup |
 
----
-
-## Environment Variables
+### Environment Variables
 
 | Variable | Purpose |
 | --- | --- |
@@ -252,8 +223,7 @@ npx -y playwright-mcp-dualhead \
 | `PLAYWRIGHT_HANDOFF_WAIT_SECONDS` | Default `--wait-timeout` |
 | `PLAYWRIGHT_DUALHEAD_LANG` | UI/notification language (`en` or `ja`) |
 | `PLAYWRIGHT_HANDOFF_MODE` | Default `--handoff-mode` (`auto`, `local`, or `remote`) |
-| `PLAYWRIGHT_REMOTE_URL` | Default `--remote-url` base URL |
-| `PLAYWRIGHT_REMOTE_TUNNEL` | Default `--remote-tunnel` (`none` or `cloudflare`) |
+| `PLAYWRIGHT_REMOTE_URL` / `PLAYWRIGHT_REMOTE_TUNNEL` | Remote base URL / tunnel provider |
 | `PLAYWRIGHT_REMOTE_PORT` / `PLAYWRIGHT_REMOTE_BIND` / `PLAYWRIGHT_REMOTE_TTL_SECONDS` | Remote handoff bind port, host, and TTL (`60–900`) |
 | `PLAYWRIGHT_NOTIFY_WEBHOOK` | Default `--notify-webhook` URL |
 | `PLAYWRIGHT_NO_STARTUP_UNLOCK` | Set to `1` to disable startup Bitwarden unlock prompt |
@@ -267,12 +237,15 @@ npx -y playwright-mcp-dualhead \
 All standard `@playwright/mcp` tools are exposed transparently, plus:
 
 1. **`handoff_to_human`**
-   - Opens a visible browser window (`local`) or issues a one-time CDP Screencast URL (`remote`), or races both simultaneously on first touch (`auto`).
+   - Opens a visible browser window (`local`), issues a one-time CDP Screencast URL (`remote`), or races both simultaneously on first touch (`auto`). When a manual login password is entered, offers one-click **Save to Bitwarden** (or amber **Overwrite Bitwarden**) on the completion bar.
    - Parameters: `reason?`, `url?`, `waitTimeoutSeconds?` (`5–45`), `target?` (`auto` | `local` | `remote`).
 2. **`browser_auto_login`** *(only exposed when `--credentials-file` / `--bitwarden-file` is set)*
-   - Matches credentials by hostname (`https://` and `localhost`/`127.0.0.1` only), resolves password in memory, submits 1-step or 2-step login forms, and falls back to `handoff_to_human` on missing credentials, CAPTCHA/verification challenges, or manual choice.
+   - Matches credentials by hostname (`https://` and `localhost`/`127.0.0.1` only), resolves password in memory, submits 1-step or 2-step login forms, persists `storageState`, and falls back to `handoff_to_human` on missing credentials, CAPTCHA/verification challenges, or manual choice.
    - Parameters: `id?`, `pick?` (`newest` | `oldest`), `waitTimeoutSeconds?` (`5–45`).
    - Tip: Add a custom field named `MCP_KEY` to a Bitwarden or 1Password item to assign a short explicit alias (e.g. `id: "work"`).
+3. **`sync_credentials`** *(only exposed when `--credentials-file` / `--bitwarden-file` is set)*
+   - Refreshes the password-free credential metadata index on demand from Bitwarden and/or 1Password. Call this after adding or updating an account so `browser_auto_login` picks it up immediately.
+   - Parameters: `provider?` (`auto` | `bitwarden` | `1password`), `folder?`, `vault?`, `waitTimeoutSeconds?` (`5–45`).
 
 ---
 
@@ -294,10 +267,13 @@ await startMcpServer({
 ## Security Notes
 
 - **Scope isolation**: Keep AI-accessible logins inside a dedicated Bitwarden folder or 1Password vault (e.g., `For Playwright MCP`).
-- **No plaintext passwords on disk**: Default `sync-1password` / `sync-bitwarden` saves only host/username/itemId metadata (`chmod 600` inside `chmod 700` directory).
-- **Local macOS dialogs only**: Master password prompts via `osascript` pass the password strictly through environment memory to `bw unlock --raw` — never through chat logs, MCP payloads, or CLI arguments.
-- **Remote exposure**: Always front remote `supergateway` endpoints with strong Bearer authentication or Zero Trust access controls.
+- **No plaintext passwords on disk**: `sync-1password`, `sync-bitwarden`, and `sync_credentials` save only host/username/itemId metadata (`chmod 600` inside `chmod 700` directory).
+- **In-memory handling & `stdin` piping**: Passwords handled by macOS unlock dialogs or manual-login capture live strictly in memory and are passed to `bw` via environment variable or `stdin` pipe — never through chat logs, MCP payloads, disk files, or CLI arguments.
+- **Layered remote protection**: Always protect `--http-port` endpoints with strong Bearer keys (`--api-key-file` / `--api-key`) or Zero Trust, and combine `Tailscale Serve` (tailnet-only HTTPS) + 24-byte random one-time URLs + single-client WS lock (`4001`) + secret `ntfy` topics for remote handoff.
 
-## License
+---
 
-MIT
+## Changelog & License
+
+- Changelog: [CHANGELOG.md (Japanese)](CHANGELOG.md)
+- License: [MIT](LICENSE)
