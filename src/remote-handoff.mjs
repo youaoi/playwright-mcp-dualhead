@@ -123,9 +123,10 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
   const msg = getMessages(lang);
 
   return `<!doctype html>
-<html lang="${lang === 'ja' ? 'ja' : 'en'}">
+<html lang="${lang === 'ja' ? 'ja' : 'en'}" class="notranslate" translate="no">
 <head>
 <meta charset="utf-8" />
+<meta name="google" content="notranslate" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
 <title>${escapeHtml(msg.remoteTitle)}</title>
 <style>
@@ -137,27 +138,27 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
   }
   .app { display: flex; flex-direction: column; height: 100%; }
   .bar {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 10px 12px; background: #111827; border-bottom: 1px solid #1f2937;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; background: #111827; border-bottom: 1px solid #1f2937;
     font-size: 13px;
   }
   .bar.done { background: #064e3b; border-bottom-color: #10b981; }
   .bar-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .btn {
-    border: 0; border-radius: 8px; padding: 7px 12px; font-size: 12.5px; font-weight: 700;
+    border: 0; border-radius: 8px; padding: 7px 11px; font-size: 12.5px; font-weight: 700;
     cursor: pointer; white-space: nowrap; background: #2563eb; color: #fff;
   }
   .btn.done-btn { background: #10b981; color: #052e16; }
   .btn.sec { background: #1f2937; color: #e2e8f0; border: 1px solid #374151; }
   .btn:disabled { opacity: 0.55; cursor: default; }
   .url-strip {
-    padding: 6px 12px; background: #0f172a; border-bottom: 1px solid #1e293b;
+    padding: 4px 10px; background: #0f172a; border-bottom: 1px solid #1e293b;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #94a3b8;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .stage {
     flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
-    padding: 8px; background: #05080f; overflow: auto;
+    padding: 4px; background: #05080f; overflow: auto;
   }
   canvas {
     max-width: 100%; max-height: 100%; width: auto; height: auto;
@@ -165,14 +166,14 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
     touch-action: none; cursor: pointer;
   }
   .controls {
-    display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 12px;
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px;
     background: #111827; border-top: 1px solid #1f2937;
-    padding-bottom: max(10px, env(safe-area-inset-bottom));
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
   }
-  .text-form { display: flex; flex: 1; min-width: 220px; gap: 6px; }
+  .text-form { display: flex; flex: 1 1 180px; min-width: 0; gap: 6px; }
   .text-input {
     flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px;
-    border: 1px solid #334155; background: #0b1020; color: #f8fafc; font-size: 14px;
+    border: 1px solid #334155; background: #0b1020; color: #f8fafc; font-size: 16px;
   }
   .status-overlay {
     position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
@@ -191,7 +192,7 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       <button id="done-btn" class="btn">${escapeHtml(msg.buttonLabel)}</button>
     </div>
     <div id="url-bar" class="url-strip">Loading...</div>
-    <div class="stage">
+    <div id="stage" class="stage">
       <canvas id="screen" width="${viewport.width}" height="${viewport.height}"></canvas>
     </div>
     <div class="controls">
@@ -202,6 +203,7 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       <button id="enter-btn" class="btn sec" type="button">Enter</button>
       <button id="bksp-btn" class="btn sec" type="button">⌫</button>
       <button id="reload-btn" class="btn sec" type="button">↻</button>
+      <button id="view-btn" class="btn sec" type="button">${escapeHtml(msg.remoteViewDesktop)}</button>
     </div>
   </div>
   <div id="overlay" class="status-overlay">
@@ -215,6 +217,7 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       const token = ${JSON.stringify(token)};
       const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(wsProto + '//' + location.host + '/ws/' + encodeURIComponent(token));
+      const stage = document.getElementById('stage');
       const canvas = document.getElementById('screen');
       const ctx = canvas.getContext('2d');
       const topbar = document.getElementById('topbar');
@@ -223,18 +226,47 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       const doneBtn = document.getElementById('done-btn');
       const textForm = document.getElementById('text-form');
       const textInput = document.getElementById('text-input');
+      const viewBtn = document.getElementById('view-btn');
       const overlay = document.getElementById('overlay');
       const overlayTitle = document.getElementById('overlay-title');
       const overlaySub = document.getElementById('overlay-sub');
 
       let lastTouchY = null;
       let moved = false;
+      let viewMode = 'auto';
+      let resizeTimer = null;
 
       const send = (obj) => {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(obj));
         }
       };
+
+      const sendViewport = () => {
+        const r = stage.getBoundingClientRect();
+        const w = Math.max(320, Math.round(r.width - 8));
+        const h = Math.max(420, Math.round(r.height - 8));
+        const useDesktop = viewMode === 'desktop' || (viewMode === 'auto' && w >= 720);
+        viewBtn.textContent = useDesktop
+          ? ${JSON.stringify(msg.remoteViewMobile)}
+          : ${JSON.stringify(msg.remoteViewDesktop)};
+        if (useDesktop) {
+          send({ type: 'viewport', mode: 'desktop' });
+        } else {
+          send({ type: 'viewport', mode: 'mobile', width: w, height: h });
+        }
+      };
+
+      ws.onopen = () => {
+        sendViewport();
+      };
+
+      window.addEventListener('resize', () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          if (viewMode !== 'desktop') sendViewport();
+        }, 200);
+      });
 
       const normPoint = (clientX, clientY) => {
         const r = canvas.getBoundingClientRect();
@@ -327,6 +359,11 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       document.getElementById('enter-btn').addEventListener('click', () => send({ type: 'key', key: 'Enter' }));
       document.getElementById('bksp-btn').addEventListener('click', () => send({ type: 'key', key: 'Backspace' }));
       document.getElementById('reload-btn').addEventListener('click', () => send({ type: 'reload' }));
+      viewBtn.addEventListener('click', () => {
+        const currentlyDesktop = viewBtn.textContent === ${JSON.stringify(msg.remoteViewMobile)};
+        viewMode = currentlyDesktop ? 'mobile' : 'desktop';
+        sendViewport();
+      });
       doneBtn.addEventListener('click', () => {
         doneBtn.disabled = true;
         doneBtn.textContent = ${JSON.stringify(msg.buttonSaving)};
@@ -383,7 +420,8 @@ export async function startRemoteHandoff({
   const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : msg.defaultHandoffReason;
   const effectiveTtl = clampRemoteTtlSeconds(ttlSeconds);
   const token = crypto.randomBytes(24).toString('base64url');
-  const viewport = page.viewportSize() || { width: 1280, height: 720 };
+  const originalViewport = typeof page.viewportSize === 'function' ? page.viewportSize() : null;
+  const viewport = originalViewport || { width: 1280, height: 720 };
 
   let activeSocket = null;
   let clientConnected = false;
@@ -393,6 +431,7 @@ export async function startRemoteHandoff({
   let initialUrl = page.url();
   let completionSent = false;
   let lastFrameData = null;
+  let viewportChanged = false;
   const waiters = new Set();
 
   const notifyWaiters = (outcome) => {
@@ -434,8 +473,18 @@ export async function startRemoteHandoff({
     }
   };
 
+  const pushFreshFrame = async () => {
+    if (!cdp || finished) return;
+    const shot = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 82 }).catch(() => null);
+    if (shot?.data && !finished) {
+      lastFrameData = shot.data;
+      sendToClient({ type: 'frame', data: shot.data });
+    }
+  };
+
   const onPageLoad = () => {
     void checkCompletion();
+    void pushFreshFrame();
   };
 
   const onFrameNav = () => {
@@ -490,6 +539,9 @@ export async function startRemoteHandoff({
     if (cdp) {
       await cdp.send('Page.stopScreencast').catch(() => {});
       await cdp.detach().catch(() => {});
+    }
+    if (viewportChanged && originalViewport && typeof page.setViewportSize === 'function') {
+      await page.setViewportSize(originalViewport).catch(() => {});
     }
     if (activeSocket && !activeSocket.destroyed) {
       try {
@@ -551,14 +603,7 @@ export async function startRemoteHandoff({
     if (lastFrameData) {
       sendToClient({ type: 'frame', data: lastFrameData });
     } else if (cdp) {
-      void cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 80 })
-        .then((shot) => {
-          if (shot?.data) {
-            lastFrameData = shot.data;
-            sendToClient({ type: 'frame', data: shot.data });
-          }
-        })
-        .catch(() => {});
+      void pushFreshFrame();
     }
 
     const decode = createWsFrameDecoder(async ({ opcode, payload }) => {
@@ -617,9 +662,41 @@ export async function startRemoteHandoff({
         const def = KEY_CODES[ev.key];
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...def }).catch(() => {});
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...def }).catch(() => {});
+      } else if (ev.type === 'viewport') {
+        if (typeof page.setViewportSize === 'function') {
+          let nextVp;
+          if (ev.mode === 'desktop') {
+            nextVp = originalViewport || { width: 1280, height: 720 };
+          } else {
+            const w = Math.min(640, Math.max(320, Math.round(Number(ev.width) || 390)));
+            const h = Math.min(900, Math.max(420, Math.round(Number(ev.height) || 600)));
+            nextVp = { width: w, height: h };
+          }
+          const cur = page.viewportSize();
+          if (!cur || cur.width !== nextVp.width || cur.height !== nextVp.height) {
+            await page.setViewportSize(nextVp).catch(() => {});
+            viewportChanged =
+              !originalViewport ||
+              nextVp.width !== originalViewport.width ||
+              nextVp.height !== originalViewport.height;
+            if (cdp) {
+              await cdp.send('Page.stopScreencast').catch(() => {});
+              await cdp
+                .send('Page.startScreencast', {
+                  format: 'jpeg',
+                  quality: 82,
+                  maxWidth: Math.min(1600, Math.max(nextVp.width * 2, 1280)),
+                  maxHeight: Math.min(1600, Math.max(nextVp.height * 2, 900)),
+                })
+                .catch(() => {});
+              await pushFreshFrame();
+            }
+          }
+        }
       } else if (ev.type === 'reload') {
         await page.reload({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
         sendToClient({ type: 'meta', url: page.url() });
+        await pushFreshFrame();
       } else if (ev.type === 'finish') {
         await cleanup({ status: 'completed' });
       }

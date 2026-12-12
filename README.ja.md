@@ -4,17 +4,25 @@
 
 ![playwright-mcp-dualhead](./assets/cover.jpg)
 
-[`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) をベースに、**普段はヘッドレスで軽快に動作**し、CAPTCHA・2FA・パスキー・手動ログインなど人の操作が必要な場面だけ**自動で表示ブラウザ（`headed`）へ引き継いでセッションを同期する** MCP ラッパーです。
+[`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) をベースに、**普段はヘッドレスで軽快に動作**し、CAPTCHA・2FA・パスキー・手動ログインなど人の操作が必要な場面だけ**表示ブラウザ（`headed`）またはスマホ／別端末向けリモート操作画面（CDP Screencast）へ引き継いでセッションを同期する** MCP ラッパーです。**Tailscale Serve**／**Cloudflare Tunnel** 経由の公開や、**ntfy / Discord / Slack** によるスマホプッシュ通知にも対応しています。
 
-さらにオプションで、**ディスクに平文パスワードを保存せず都度取得する** Bitwarden / 1Password 自動ログイン（`browser_auto_login`）にも対応しています。
+さらにオプションで、**ディスクに平文パスワードを保存せず都度取得する** Bitwarden / 1Password 自動ログイン（`browser_auto_login`）も備えています。
 
 ---
 
 ## 動作デモ
 
+### 1. スマホ・リモート引き継ぎ（`v0.3` / CDP Screencast + Push 通知）
+
+![playwright-mcp-dualhead リモートモバイルデモ](./assets/demo-remote.gif)
+
+*実環境での動作例: ヘッドレス側が 2FA 認証コード画面に到達 → `handoff_to_human` が `Page.startScreencast` + ワンタイム URL（`/s/<token>`）を起動し **ntfy** 等へ通知送信 → スマホ画面から OTP 入力＆送信 → **Done & Close** をタップして即座に Headless 側へ認証済みセッションを同期。*
+
+### 2. ローカル GUI 引き継ぎ & 自動ログイン
+
 ![playwright-mcp-dualhead 動作デモ](./assets/demo.gif)
 
-*実環境での動作例: `browser_navigate` → `browser_auto_login` → 2段階認証画面 → `handoff_to_human` が Cookie を引き継いで表示ブラウザを起動 → 承認後に **Done & Close** → Headless 側へ即座にログイン状態を同期。*（[MP4 動画](./assets/demo.mp4)）
+*実環境での動作例: `browser_navigate` → `browser_auto_login` → 2段階認証画面 → `handoff_to_human` が Cookie を引き継いで表示ブラウザ（`960×620`）を起動 → 承認後に **Done & Close** → Headless 側へ即座にログイン状態を同期。*
 
 ---
 
@@ -29,11 +37,17 @@ MCP クライアント ──▶ playwright-mcp-dualhead (通常は Headless @pl
                           │       ├─ Bitwarden 未解錠時 (macOS): ネイティブ隠し入力ダイアログで解錠
                           │       └─ CAPTCHA / 認証情報なし / 手動ログイン選択時 ──▶ handoff_to_human
                           │
-                          └──▶ handoff_to_human
-                                  ├─ モード: local / remote / auto（auto はローカルGUIとリモートURLを同時起動し先着優先）
-                                  ├─ ローカルGUI: 画面ロックチェック ──▶ 960×620 ウィンドウ + フローティングバー
-                                  ├─ リモートスマホ操作: CDP Screencast + WebSocket（/s/<token>）+ Webhook 通知
-                                  └─ 完了後 storageState を保存して Headless 側を即時リロード
+                          └──▶ handoff_to_human (--handoff-mode auto | local | remote)
+                                  ├─ ローカルGUI (画面ロック解除時): 960×620 ウィンドウ + フローティングバー
+                                  ├─ 先着優先レース (auto): ローカルGUIとリモートURLを同時起動し、先に操作された方を採用
+                                  └─ リモートスマホ／別端末操作:
+                                       ├─ 一時 HTTP + RFC 6455 WebSocket (/s/<24B-token>, TTL 60〜900秒)
+                                       ├─ CDP Page.startScreencast + captureScreenshot + 入力イベント転送
+                                       ├─ 公開経路: Tailscale Serve (--remote-url, Tailnet限定HTTPS) / Cloudflare Quick Tunnel (cloudflared)
+                                       └─ Push 通知 Webhook (--notify-webhook):
+                                            ├─ ntfy (ntfy.sh / セルフホスト ?format=ntfy, Clickヘッダ即起動, RFC 2047 UTF-8対応)
+                                            ├─ Discord (Incoming Webhook)
+                                            └─ Slack / 汎用 JSON POST ({ title, message, url, reason })
 ```
 
 ### 主な機能
@@ -47,8 +61,13 @@ MCP クライアント ──▶ playwright-mcp-dualhead (通常は Headless @pl
     - 完了して閉じる → セッションを `--storage-state` へ保存し、ヘッドレス側を即座にリロード
 - **スマホ／別マシン向けリモート引き継ぎ（CDP Screencast / `--handoff-mode auto|remote|local`）**
   - 外出先や Mac がスリープ／画面ロック中でも、ヘッドレスページを `Page.startScreencast` でリアルタイム配信するワンタイム URL（`/s/<ランダムトークン>`）を発行し、スマホブラウザ上からタップ・スクロール・テキスト送信・Enter/Backspace/リロード・「完了して閉じる」操作ができます（追加 npm 依存なしの軽量 HTTP + WebSocket UI）。
-  - 自前の HTTPS リバースプロキシ／Tailscale Serve（`--remote-url https://...`）や一時 Cloudflare Tunnel（`--remote-tunnel cloudflare`、`cloudflared` 利用）、Push 通知 Webhook（`--notify-webhook https://ntfy.sh/...` / Discord / Slack / 汎用 JSON）に対応しています。
-  - `--remote-url` または `--remote-tunnel` 設定時は `--handoff-mode` が既定で **`auto`** になり、Mac の画面ロック解除中なら**ローカル GUI ウィンドウとリモート URL を同時起動して先着優先（First-Touch Wins）**で片方を自動終了します。
+  - **公開経路の選択**: 自前の HTTPS リバースプロキシ／**Tailscale Serve**（`--remote-url https://<dns>:8444`、Tailnet 内限定公開）または一時的な **Cloudflare Quick Tunnel**（`--remote-tunnel cloudflare`、`cloudflared tunnel --url` 自動起動）を選択できます。
+  - **Push 通知の仕組み（`--notify-webhook`）**:
+    - **ntfy**（`https://ntfy.sh/<秘密トピック>`、セルフホストは `?format=ntfy` 付与）: 日本語タイトル等の非 ASCII 文字を RFC 2047 UTF-8 Base64（`=?UTF-8?B?...?=`）へ自動変換した上で、`Click: <ワンタイムURL>` ヘッダを付与して送信します。スマホのロック画面に出た通知をタップするだけで即座にブラウザで開きます。
+    - **Discord**（`discord.com/api/webhooks/...`）・**Slack**（`hooks.slack.com/services/...`）・**汎用 Webhook**: サービス別の整形ペイロードまたは `{ title, message, url, reason, text, content }` の JSON POST を送信します。
+    - **多層防御**: `Tailscale Serve`（Tailnet 外からの接続遮断）＋ 推測困難な秘密トピック ＋ 24 バイト乱数ワンタイム URL ＋ 単一端末占有（2 接続目は WebSocket `4001` 拒否）の組み合わせにより、外出先でも安全に運用できます。
+  - **スマホ画面への自動レスポンシブ最適化**: リモート端末接続中はスマホ実画面サイズに合わせてヘッドレス側のビューポートを一時リサイズし（PC 表示の縮小で文字が小さくなる問題を解消）、完了時に元の PC ビューポートへ自動復元します。下部バーの **PC表示 / スマホ表示** ボタンでいつでも切り替え可能です。
+  - **先着優先レース（`--handoff-mode auto`）**: `--remote-url` または `--remote-tunnel` 指定時は既定で `auto` になり、Mac の画面ロック解除中ならローカル GUI とリモート URL を同時起動し、先に操作があった方だけを残します。ローカル側が無操作でタイムアウトした場合も、リモート URL は TTL（`60〜900` 秒、既定 `300` 秒）のあいだ有効のまま待機します。
   - *制約*: リモート Screencast はサーバー側のブラウザ画面のみ転送するため、手元端末の OS 生体認証パスキー（WebAuthn）や同一スマホカメラでの QR 読み取りには非対応です（ハードウェアパスキー等は `target: "local"` を使用）。
 - **パスワード非保存・都度取得の自動ログイン（`browser_auto_login`）**
   - `--credentials-file <path>`（旧 `--bitwarden-file <path>`）指定時のみツールを公開します。

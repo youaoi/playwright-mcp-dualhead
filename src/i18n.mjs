@@ -34,6 +34,8 @@ const MESSAGES = {
     remoteExpiredBody: 'This one-time remote link has expired or was cancelled.',
     remoteBusyTitle: 'Already Claimed',
     remoteBusyBody: 'Another browser window already claimed this remote session.',
+    remoteViewDesktop: 'PC View',
+    remoteViewMobile: 'Mobile View',
   },
   ja: {
     bannerPending: (reason) =>
@@ -70,6 +72,8 @@ const MESSAGES = {
     remoteExpiredBody: 'このワンタイムリンクは期限切れまたはキャンセルされました。',
     remoteBusyTitle: '他の端末で操作中です',
     remoteBusyBody: 'すでに別のブラウザがこのリモートセッションに接続しています。',
+    remoteViewDesktop: 'PC表示',
+    remoteViewMobile: 'スマホ表示',
   },
 };
 

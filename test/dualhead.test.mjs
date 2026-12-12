@@ -631,10 +631,14 @@ test('startRemoteHandoff serves one-time UI, streams screencast, dispatches CDP 
   };
 
   let persistedCalls = 0;
+  let currentVp = { width: 1280, height: 800 };
   const pageHandlers = new Map();
   const fakePage = {
     url: () => 'https://example.com/login',
-    viewportSize: () => ({ width: 1280, height: 800 }),
+    viewportSize: () => currentVp,
+    async setViewportSize(vp) {
+      currentVp = vp;
+    },
     context: () => ({
       newCDPSession: async () => fakeCdp,
     }),
@@ -672,6 +676,7 @@ test('startRemoteHandoff serves one-time UI, streams screencast, dispatches CDP 
 
     const badRes = await fetch(`${parsed.origin}/s/invalid-token`);
     assert.equal(badRes.status, 404);
+    assert.match(badRes.headers.get('content-type') || '', /text\/html/);
 
     const htmlRes = await fetch(handle.shareUrl);
     assert.equal(htmlRes.status, 200);
@@ -697,6 +702,11 @@ test('startRemoteHandoff serves one-time UI, streams screencast, dispatches CDP 
     assert.equal(ws2Close.payload.readUInt16BE(0), 4001);
 
     ws1.sendJson({ type: 'click', x: 0.5, y: 0.25 });
+    ws1.sendJson({ type: 'viewport', mode: 'mobile', width: 390, height: 600 });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(currentVp, { width: 390, height: 600 });
+
+    ws1.sendJson({ type: 'click', x: 0.5, y: 0.5 });
     ws1.sendJson({ type: 'insertText', text: '123456' });
     ws1.sendJson({ type: 'key', key: 'Enter' });
     await new Promise((r) => setTimeout(r, 40));
@@ -712,8 +722,10 @@ test('startRemoteHandoff serves one-time UI, streams screencast, dispatches CDP 
     const outcome = await handle.waitForProgress(5);
     assert.equal(outcome.status, 'completed');
     assert.equal(persistedCalls, 1);
+    assert.deepEqual(currentVp, { width: 1280, height: 800 });
 
     assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed' && c.params.x === 640 && c.params.y === 200));
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed' && c.params.x === 195 && c.params.y === 300));
     assert.ok(cdpCalls.some((c) => c.method === 'Input.insertText' && c.params.text === '123456'));
     assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'Enter'));
     assert.ok(cdpCalls.some((c) => c.method === 'Page.stopScreencast'));

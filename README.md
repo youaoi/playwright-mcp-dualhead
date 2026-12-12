@@ -4,17 +4,25 @@
 
 ![playwright-mcp-dualhead](./assets/cover.jpg)
 
-A smart wrapper around [`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) that runs **headless by default** for speed and stability, and dynamically switches to a **visible browser window (`headed`)** whenever human intervention is needed — for CAPTCHAs, 2FA, passkeys, or manual login — then seamlessly syncs cookies and `localStorage` back to the headless session.
+A smart wrapper around [`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) that runs **headless by default** for speed and stability, and dynamically hands off browser control whenever human intervention is needed — either to a **visible local desktop window (`headed`)** or to your **phone / remote browser via CDP Screencast** (with **Tailscale Serve** / **Cloudflare Tunnel** and **ntfy / Discord / Slack** push notifications) — then seamlessly syncs cookies and `localStorage` back to the headless session.
 
 Optionally provides **zero-plaintext, on-demand auto-login** (`browser_auto_login`) backed by **Bitwarden (`bw`)** and **1Password (`op`)**.
 
 ---
 
-## Demo
+## Demos
+
+### 1. Remote / Mobile Handoff (`v0.3`) — CDP Screencast + Push Notification
+
+![playwright-mcp-dualhead remote mobile demo](./assets/demo-remote.gif)
+
+*Real execution: `browser_navigate` hits a 2FA OTP gate → `handoff_to_human` starts CDP `Page.startScreencast` + one-time URL (`/s/<token>`) and sends an **ntfy** push notification → user taps OTP & clicks **Verify** on mobile → clicks **Done & Close** → authenticated session syncs straight back to headless.*
+
+### 2. Local Desktop Handoff & Credential Auto-Login
 
 ![playwright-mcp-dualhead demo](./assets/demo.gif)
 
-*Real execution: `browser_navigate` → `browser_auto_login` → 2FA gate → `handoff_to_human` opens a visible Chromium window with live cookies and the floating banner → user approves & clicks **Done & Close** → session syncs straight back to headless.* ([Download MP4](./assets/demo.mp4))
+*Real execution: `browser_navigate` → `browser_auto_login` → 2FA gate → `handoff_to_human` opens a visible Chromium window (`960×620`) with live cookies and the floating banner → user approves & clicks **Done & Close** → session syncs straight back to headless.*
 
 ---
 
@@ -40,11 +48,17 @@ MCP Client ──▶ playwright-mcp-dualhead (Headless @playwright/mcp)
                     │       ├─ If Bitwarden locked on macOS: native hidden-password dialog
                     │       └─ On CAPTCHA / missing entry / "Manual Login" ──▶ handoff_to_human
                     │
-                    └──▶ handoff_to_human
-                            ├─ Mode: local / remote / auto (auto races Local GUI + Remote URL, first-touch wins)
-                            ├─ Local GUI: macOS/Linux screen lock check ──▶ 960×620 window + banner
-                            ├─ Remote Mobile/Web: CDP Screencast + WebSocket on /s/<token> + webhook notify
-                            └─ Save updated storageState back to headless & reload page
+                    └──▶ handoff_to_human (--handoff-mode auto | local | remote)
+                            ├─ Local GUI (desktop unlocked): 960×620 Chromium window + floating Done banner
+                            ├─ First-Touch Race (auto): runs Local GUI & Remote URL in parallel; first touch cancels the other
+                            └─ Remote Mobile / Web:
+                                 ├─ Ephemeral HTTP + RFC 6455 WebSocket (/s/<24B-token>, TTL 60–900s)
+                                 ├─ Live CDP Page.startScreencast + Page.captureScreenshot + Input forwarding
+                                 ├─ Exposure: Tailscale Serve (--remote-url, tailnet-only HTTPS) or Cloudflare Quick Tunnel (--remote-tunnel cloudflare via cloudflared)
+                                 └─ Push Notification (--notify-webhook):
+                                      ├─ ntfy (ntfy.sh / self-hosted ?format=ntfy, Click header tap-to-open, RFC 2047 UTF-8 Title)
+                                      ├─ Discord (Incoming Webhook markdown payload)
+                                      └─ Slack / Generic JSON POST ({ title, message, url, reason })
 ```
 
 ---
@@ -61,8 +75,14 @@ MCP Client ──▶ playwright-mcp-dualhead (Headless @playwright/mcp)
     - Completed & closed within timeout → persists cookies/`localStorage` (`--storage-state` if configured) and reloads the headless page immediately.
 - **Remote / Mobile Handoff via CDP Screencast (`--handoff-mode auto|remote|local`)**
   - When away from your Mac or when your desktop screen is locked, `handoff_to_human` exposes an ephemeral one-time URL (`/s/<random-token>`) streaming the live headless page via `Page.startScreencast` over a zero-dependency WebSocket UI (supports tap-to-click, scroll, text input, Enter/Backspace/Reload, and **Done & Close**).
-  - Use your own HTTPS reverse proxy / Tailscale Serve (`--remote-url https://...`) or an ephemeral Cloudflare Quick Tunnel (`--remote-tunnel cloudflare`, requires `cloudflared`), plus optional push notifications (`--notify-webhook https://ntfy.sh/...`, Discord, Slack, or generic JSON).
-  - When `--remote-url` or `--remote-tunnel` is configured, `--handoff-mode` defaults to **`auto`**: if the desktop GUI is unlocked, it opens both the local window and the remote URL simultaneously and cancels the loser on first interaction (**first-touch wins**).
+  - **Transport options**: pair with your own HTTPS reverse proxy / **Tailscale Serve** (`--remote-url https://<dns>:8444`, tailnet-private HTTPS/WSS) or an ephemeral **Cloudflare Quick Tunnel** (`--remote-tunnel cloudflare`, spawns `cloudflared tunnel --url` on demand).
+  - **Push Notification Architecture (`--notify-webhook`)**:
+    - **ntfy** (`https://ntfy.sh/<secret-topic>` or self-hosted `?format=ntfy`): Sends an RFC 2047 UTF-8 `Title` header (preventing non-ASCII `fetch` header errors) and a `Click: <one-time URL>` header so tapping the lock-screen notification opens the browser directly.
+    - **Discord** (`discord.com/api/webhooks/...`): Posts formatted markdown (`**title**\nmessage` with clickable URL).
+    - **Slack** (`hooks.slack.com/services/...`) & **Generic Webhooks**: Sends `{ title, message, url, reason, text, content }` JSON.
+    - Combining **Tailscale Serve (`tailnet only`) + secret ntfy topic + 24-byte random one-time token + single-client lock (WS close `4001`)** ensures that even if a notification URL were leaked, external devices outside your Tailnet cannot connect.
+  - **Auto-Responsive Mobile Viewport**: Automatically resizes the headless page viewport to fit the phone's screen while active (rendering mobile layouts cleanly without tiny desktop text) and restores the original desktop viewport upon completion, with a one-tap **PC View / Mobile View** toggle.
+  - **First-Touch Wins (`--handoff-mode auto`)**: When `--remote-url` or `--remote-tunnel` is configured and the desktop GUI is unlocked, `handoff_to_human` launches both the local window and the remote URL simultaneously and cancels the loser on first interaction. If the local window times out unattended, the remote link stays active for its full TTL (`60–900`s, default `300`s).
   - *Limitation*: Remote CDP Screencast cannot interact with host-local OS security keys / WebAuthn Passkeys or scan QR codes requiring the device camera against the phone's own screen (use `target: "local"` for hardware passkeys).
 - **Zero-Plaintext On-Demand Auto-Login (`browser_auto_login`)**
   - Only exposed when `--credentials-file <path>` (or legacy `--bitwarden-file <path>`) is provided.
