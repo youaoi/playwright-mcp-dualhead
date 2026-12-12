@@ -130,6 +130,29 @@ export async function persistContextStorageState(context, storagePath) {
 }
 
 /**
+ * Snapshot cookies and the localStorage of currently open pages without opening
+ * new ones. context.storageState() opens a temporary page for every visited
+ * origin that no tab is showing, which is visible as a flashing tab in headed
+ * windows, so it must not be polled.
+ */
+export async function captureLiveState(context, previousState) {
+  const cookies = await context.cookies();
+  const originMap = new Map((previousState?.origins || []).map((o) => [o.origin, o]));
+  for (const page of context.pages()) {
+    const snapshot = await page
+      .evaluate(() => ({
+        origin: window.location.origin,
+        localStorage: Object.entries(window.localStorage).map(([name, value]) => ({ name, value })),
+      }))
+      .catch(() => null);
+    if (snapshot && snapshot.origin !== 'null' && snapshot.localStorage.length > 0) {
+      originMap.set(snapshot.origin, snapshot);
+    }
+  }
+  return { cookies, origins: [...originMap.values()] };
+}
+
+/**
  * Send an OS desktop notification safely (currently macOS via osascript argv).
  */
 export function sendDesktopNotification(title, message, { enabled = true, platform = process.platform } = {}) {
@@ -467,7 +490,18 @@ export async function openHandoffWindow({
 
   const captureState = async () => {
     try {
-      latestState = await context.storageState();
+      latestState = await captureLiveState(context, latestState);
+    } catch {
+      // context already closing/closed
+    }
+  };
+
+  // Includes origins no tab is showing (e.g. login iframes). Only call right
+  // before closing the window: it may briefly open a temporary tab.
+  const captureFullState = async () => {
+    try {
+      const full = await context.storageState();
+      latestState = { cookies: full.cookies, origins: mergeStorageStates(latestState, full).origins };
     } catch {
       // context already closing/closed
     }
@@ -495,7 +529,7 @@ export async function openHandoffWindow({
     clearTimeout(timeoutTimer);
     let bitwardenSave = null;
     if (save) {
-      await captureState();
+      await captureFullState();
       await persistAndSync();
       if (saveToBitwarden && canSaveToBitwarden && capturedStore.hasCredential()) {
         const raw = capturedStore.peekRaw();

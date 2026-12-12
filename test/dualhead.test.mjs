@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import dotenv from 'dotenv';
+import { chromium } from 'playwright';
 import {
   findMatchingEntries,
   isAllowedLoginUrl,
@@ -14,6 +15,7 @@ import {
   selectCredentialEntry,
 } from '../src/auto-login.mjs';
 import {
+  captureLiveState,
   clampWaitTimeoutSeconds,
   isLikelyLoginPath,
   mergeStorageStates,
@@ -1209,5 +1211,51 @@ test('startRemoteHandoff emits overwrite saveOffer and saves to Bitwarden on fin
     ws.socket.destroy();
   } finally {
     await handle.cancel().catch(() => {});
+  }
+});
+
+test('captureLiveState never opens temporary pages while context.storageState does', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext();
+    await context.route('**/*', (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<html></html>' }),
+    );
+    const page = await context.newPage();
+    await page.goto('https://first.example/');
+    await page.evaluate(() => window.localStorage.setItem('k', 'first'));
+    const initial = await captureLiveState(context, null);
+
+    // Leave first.example so that no tab shows it any more.
+    await page.goto('https://second.example/');
+    await page.evaluate(() => {
+      window.localStorage.setItem('k', 'second');
+      document.cookie = 'sid=1; path=/';
+    });
+
+    // Temporary storage-state pages emit no Playwright 'page' event; watch CDP targets.
+    const cdp = await browser.newBrowserCDPSession();
+    let openedPages = 0;
+    let discovering = false;
+    cdp.on('Target.targetCreated', ({ targetInfo }) => {
+      if (discovering && targetInfo.type === 'page') openedPages += 1;
+    });
+    await cdp.send('Target.setDiscoverTargets', { discover: true });
+    discovering = true;
+    const state = await captureLiveState(context, initial);
+    assert.equal(openedPages, 0);
+    assert.deepEqual(
+      state.origins.map((o) => [o.origin, o.localStorage[0].value]).sort(),
+      [
+        ['https://first.example', 'first'],
+        ['https://second.example', 'second'],
+      ],
+    );
+    assert.ok(state.cookies.some((c) => c.name === 'sid'));
+
+    await context.storageState();
+    assert.equal(openedPages, 1);
+  } finally {
+    await browser.close();
   }
 });
