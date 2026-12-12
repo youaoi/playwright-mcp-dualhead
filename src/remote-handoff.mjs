@@ -152,29 +152,45 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
   .btn.sec { background: #1f2937; color: #e2e8f0; border: 1px solid #374151; }
   .btn:disabled { opacity: 0.55; cursor: default; }
   .url-strip {
+    display: flex; align-items: center; gap: 8px;
     padding: 4px 10px; background: #0f172a; border-bottom: 1px solid #1e293b;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #94a3b8;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  .url-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .focus-badge {
+    display: none; flex-shrink: 0; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    padding: 2px 7px; border-radius: 999px; background: #064e3b; color: #6ee7b7; border: 1px solid #10b981;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10.5px; font-weight: 700;
+  }
+  .focus-badge.show { display: inline-block; }
   .stage {
+    position: relative;
     flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
-    padding: 4px; background: #05080f; overflow: auto;
+    padding: 4px; background: #05080f; overflow: hidden;
   }
   canvas {
     max-width: 100%; max-height: 100%; width: auto; height: auto;
     border-radius: 8px; border: 1px solid #1f2937; background: #fff;
-    touch-action: none; cursor: pointer;
+    touch-action: none; cursor: pointer; display: block;
   }
+  .tap-dot {
+    position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px;
+    border-radius: 50%; border: 2px solid #38bdf8; background: rgba(56, 189, 248, 0.25);
+    pointer-events: none; opacity: 0; transform: scale(0.5);
+    transition: transform 0.28s ease-out, opacity 0.28s ease-out;
+  }
+  .tap-dot.pop { opacity: 1; transform: scale(1.25); }
   .controls {
     display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px;
     background: #111827; border-top: 1px solid #1f2937;
     padding-bottom: max(8px, env(safe-area-inset-bottom));
   }
-  .text-form { display: flex; flex: 1 1 180px; min-width: 0; gap: 6px; }
+  .text-form { display: flex; flex: 1 1 200px; min-width: 0; gap: 6px; }
   .text-input {
     flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px;
     border: 1px solid #334155; background: #0b1020; color: #f8fafc; font-size: 16px;
   }
+  .text-input.focused-target { border-color: #10b981; }
   .status-overlay {
     position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
     background: rgba(5, 8, 15, 0.85); text-align: center; padding: 24px; z-index: 20;
@@ -191,15 +207,21 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       <span id="status-msg" class="bar-text">${escapeHtml(msg.remoteBannerPending(reason))}</span>
       <button id="done-btn" class="btn">${escapeHtml(msg.buttonLabel)}</button>
     </div>
-    <div id="url-bar" class="url-strip">Loading...</div>
+    <div class="url-strip">
+      <span id="url-bar" class="url-text">Loading...</span>
+      <span id="focus-badge" class="focus-badge"></span>
+    </div>
     <div id="stage" class="stage">
       <canvas id="screen" width="${viewport.width}" height="${viewport.height}"></canvas>
+      <div id="tap-dot" class="tap-dot"></div>
     </div>
     <div class="controls">
       <form id="text-form" class="text-form">
-        <input id="text-input" class="text-input" type="text" autocomplete="off" placeholder="${escapeHtml(msg.remoteInputPlaceholder)}" />
+        <input id="text-input" class="text-input" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${escapeHtml(msg.remoteInputPlaceholder)}" />
+        <button id="mask-btn" class="btn sec" type="button" style="display:none;padding:7px 9px;" aria-label="Toggle visibility">👁</button>
         <button class="btn" type="submit">${escapeHtml(msg.remoteSendText)}</button>
       </form>
+      <button id="tab-btn" class="btn sec" type="button">Tab</button>
       <button id="enter-btn" class="btn sec" type="button">Enter</button>
       <button id="bksp-btn" class="btn sec" type="button">⌫</button>
       <button id="reload-btn" class="btn sec" type="button">↻</button>
@@ -223,18 +245,31 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       const topbar = document.getElementById('topbar');
       const statusMsg = document.getElementById('status-msg');
       const urlBar = document.getElementById('url-bar');
+      const focusBadge = document.getElementById('focus-badge');
+      const tapDot = document.getElementById('tap-dot');
       const doneBtn = document.getElementById('done-btn');
       const textForm = document.getElementById('text-form');
       const textInput = document.getElementById('text-input');
+      const maskBtn = document.getElementById('mask-btn');
       const viewBtn = document.getElementById('view-btn');
       const overlay = document.getElementById('overlay');
       const overlayTitle = document.getElementById('overlay-title');
       const overlaySub = document.getElementById('overlay-sub');
 
+      const defaultPlaceholder = ${JSON.stringify(msg.remoteInputPlaceholder)};
+      const focusPrefix = ${JSON.stringify(msg.remoteFocusPrefix)};
+      const fallbackFieldLabel = ${JSON.stringify(msg.remoteInputFieldFallback)};
+
+      let touchStartX = null;
+      let touchStartY = null;
       let lastTouchY = null;
       let moved = false;
       let viewMode = 'auto';
+      let lastViewportWidth = 0;
       let resizeTimer = null;
+      let tapTimer = null;
+      let isPasswordFocus = false;
+      let maskRevealed = false;
 
       const send = (obj) => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -242,10 +277,54 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
         }
       };
 
-      const sendViewport = () => {
+      const showTapDot = (clientX, clientY) => {
+        const sr = stage.getBoundingClientRect();
+        tapDot.style.left = (clientX - sr.left) + 'px';
+        tapDot.style.top = (clientY - sr.top) + 'px';
+        tapDot.classList.remove('pop');
+        void tapDot.offsetWidth;
+        tapDot.classList.add('pop');
+        clearTimeout(tapTimer);
+        tapTimer = setTimeout(() => tapDot.classList.remove('pop'), 320);
+      };
+
+      const updateFocusUi = (focusInfo) => {
+        if (focusInfo && focusInfo.isInput) {
+          const label = focusInfo.label || fallbackFieldLabel;
+          focusBadge.textContent = focusPrefix + ' ' + label;
+          focusBadge.classList.add('show');
+          textInput.classList.add('focused-target');
+          textInput.placeholder = label + '...';
+          isPasswordFocus = focusInfo.inputType === 'password';
+          if (isPasswordFocus) {
+            maskBtn.style.display = '';
+            textInput.type = maskRevealed ? 'text' : 'password';
+          } else {
+            maskRevealed = false;
+            maskBtn.style.display = 'none';
+            textInput.type = focusInfo.inputType === 'email' ? 'email' : 'text';
+          }
+        } else {
+          focusBadge.textContent = '';
+          focusBadge.classList.remove('show');
+          textInput.classList.remove('focused-target');
+          textInput.placeholder = defaultPlaceholder;
+          isPasswordFocus = false;
+          maskRevealed = false;
+          maskBtn.style.display = 'none';
+          textInput.type = 'text';
+        }
+      };
+
+      const sendViewport = (force = false) => {
+        if (!force && document.activeElement === textInput) return;
         const r = stage.getBoundingClientRect();
         const w = Math.max(320, Math.round(r.width - 8));
         const h = Math.max(420, Math.round(r.height - 8));
+        if (!force && lastViewportWidth > 0 && Math.abs(w - lastViewportWidth) < 24) {
+          return;
+        }
+        lastViewportWidth = w;
         const useDesktop = viewMode === 'desktop' || (viewMode === 'auto' && w >= 720);
         viewBtn.textContent = useDesktop
           ? ${JSON.stringify(msg.remoteViewMobile)}
@@ -258,14 +337,14 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       };
 
       ws.onopen = () => {
-        sendViewport();
+        sendViewport(true);
       };
 
       window.addEventListener('resize', () => {
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => {
-          if (viewMode !== 'desktop') sendViewport();
-        }, 200);
+          if (viewMode !== 'desktop') sendViewport(false);
+        }, 250);
       });
 
       const normPoint = (clientX, clientY) => {
@@ -296,6 +375,8 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
             doneBtn.className = 'btn done-btn';
             if (msg.message) statusMsg.textContent = msg.message;
           }
+        } else if (msg.type === 'focus') {
+          updateFocusUi(msg);
         } else if (msg.type === 'closed') {
           overlayTitle.textContent = msg.title || overlayTitle.textContent;
           overlaySub.textContent = msg.message || overlaySub.textContent;
@@ -312,10 +393,16 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       };
 
       canvas.addEventListener('pointerdown', (e) => {
+        if (document.activeElement === textInput) {
+          textInput.blur();
+        }
         if (e.pointerType === 'touch') {
+          touchStartX = e.clientX;
+          touchStartY = e.clientY;
           lastTouchY = e.clientY;
           moved = false;
         } else {
+          showTapDot(e.clientX, e.clientY);
           const pt = normPoint(e.clientX, e.clientY);
           send({ type: 'click', x: pt.x, y: pt.y });
         }
@@ -323,12 +410,17 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
 
       canvas.addEventListener('pointermove', (e) => {
         if (e.pointerType === 'touch' && lastTouchY !== null) {
-          const dy = lastTouchY - e.clientY;
-          if (Math.abs(dy) > 8) {
+          const totalDist = Math.hypot(e.clientX - touchStartX, e.clientY - touchStartY);
+          if (totalDist > 14) {
             moved = true;
-            lastTouchY = e.clientY;
-            const pt = normPoint(e.clientX, e.clientY);
-            send({ type: 'wheel', x: pt.x, y: pt.y, deltaY: dy * 2 });
+          }
+          if (moved) {
+            const dy = lastTouchY - e.clientY;
+            if (Math.abs(dy) > 4) {
+              lastTouchY = e.clientY;
+              const pt = normPoint(e.clientX, e.clientY);
+              send({ type: 'wheel', x: pt.x, y: pt.y, deltaY: dy * 2 });
+            }
           }
         }
       });
@@ -336,11 +428,21 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       canvas.addEventListener('pointerup', (e) => {
         if (e.pointerType === 'touch') {
           if (!moved) {
+            showTapDot(e.clientX, e.clientY);
             const pt = normPoint(e.clientX, e.clientY);
             send({ type: 'click', x: pt.x, y: pt.y });
           }
+          touchStartX = null;
+          touchStartY = null;
           lastTouchY = null;
         }
+      });
+
+      canvas.addEventListener('pointercancel', () => {
+        touchStartX = null;
+        touchStartY = null;
+        lastTouchY = null;
+        moved = false;
       });
 
       canvas.addEventListener('wheel', (e) => {
@@ -356,13 +458,19 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
         textInput.value = '';
       });
 
+      maskBtn.addEventListener('click', () => {
+        if (!isPasswordFocus) return;
+        maskRevealed = !maskRevealed;
+        textInput.type = maskRevealed ? 'text' : 'password';
+      });
+      document.getElementById('tab-btn').addEventListener('click', () => send({ type: 'key', key: 'Tab' }));
       document.getElementById('enter-btn').addEventListener('click', () => send({ type: 'key', key: 'Enter' }));
       document.getElementById('bksp-btn').addEventListener('click', () => send({ type: 'key', key: 'Backspace' }));
       document.getElementById('reload-btn').addEventListener('click', () => send({ type: 'reload' }));
       viewBtn.addEventListener('click', () => {
         const currentlyDesktop = viewBtn.textContent === ${JSON.stringify(msg.remoteViewMobile)};
         viewMode = currentlyDesktop ? 'mobile' : 'desktop';
-        sendViewport();
+        sendViewport(true);
       });
       doneBtn.addEventListener('click', () => {
         doneBtn.disabled = true;
@@ -421,7 +529,19 @@ export async function startRemoteHandoff({
   const effectiveTtl = clampRemoteTtlSeconds(ttlSeconds);
   const token = crypto.randomBytes(24).toString('base64url');
   const originalViewport = typeof page.viewportSize === 'function' ? page.viewportSize() : null;
-  const viewport = originalViewport || { width: 1280, height: 720 };
+  const measuredViewport =
+    originalViewport ||
+    (await page
+      .evaluate(() => ({
+        width: Math.max(1, Math.round(window.innerWidth || 0)),
+        height: Math.max(1, Math.round(window.innerHeight || 0)),
+      }))
+      .catch(() => null)) ||
+    { width: 1280, height: 720 };
+  const viewport = {
+    width: measuredViewport.width > 0 ? measuredViewport.width : 1280,
+    height: measuredViewport.height > 0 ? measuredViewport.height : 720,
+  };
 
   let activeSocket = null;
   let clientConnected = false;
@@ -432,7 +552,108 @@ export async function startRemoteHandoff({
   let completionSent = false;
   let lastFrameData = null;
   let viewportChanged = false;
+  let emulationApplied = false;
+  let activeViewport = { width: viewport.width, height: viewport.height };
+  let lastFrameViewport = null;
   const waiters = new Set();
+
+  const waitBrief = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+
+  const inspectFocusedElement = async () =>
+    page
+      .evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body || el === document.documentElement) {
+          return { isInput: false };
+        }
+        const tag = el.tagName;
+        const rawType = (el.getAttribute('type') || 'text').toLowerCase();
+        const nonTextTypes = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color']);
+        const isInput =
+          (tag === 'INPUT' && !nonTextTypes.has(rawType)) ||
+          tag === 'TEXTAREA' ||
+          Boolean(el.isContentEditable);
+        if (!isInput) {
+          return { isInput: false };
+        }
+        const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+        let label = '';
+        if (el.labels && el.labels.length > 0) {
+          label = clean(el.labels[0].innerText || el.labels[0].textContent);
+        }
+        if (!label) label = clean(el.getAttribute('aria-label'));
+        if (!label) label = clean(el.getAttribute('placeholder'));
+        if (!label) {
+          const id = el.getAttribute('id');
+          if (id) {
+            const explicit = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+            if (explicit) label = clean(explicit.innerText || explicit.textContent);
+          }
+        }
+        if (!label) {
+          const parent = el.parentElement;
+          const prevLabel = parent?.previousElementSibling?.tagName === 'LABEL'
+            ? parent.previousElementSibling
+            : el.previousElementSibling?.tagName === 'LABEL'
+              ? el.previousElementSibling
+              : parent?.querySelector('label');
+          if (prevLabel) label = clean(prevLabel.innerText || prevLabel.textContent);
+        }
+        if (!label) label = clean(el.getAttribute('name'));
+        return {
+          isInput: true,
+          inputType: tag === 'TEXTAREA' ? 'textarea' : rawType,
+          label,
+        };
+      })
+      .catch(() => ({ isInput: false }));
+
+  const ensureFocusAtPoint = async (x, y) => {
+    let focus = await inspectFocusedElement();
+    if (focus.isInput) return focus;
+    const focusedFallback = await page
+      .evaluate(({ px, py }) => {
+        const hit = document.elementFromPoint(px, py);
+        if (!hit) return false;
+        const nonTextTypes = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color']);
+        const isEditable = (node) => {
+          if (!node || !(node instanceof HTMLElement)) return false;
+          if (node.tagName === 'TEXTAREA' || node.isContentEditable) return true;
+          if (node.tagName === 'INPUT') {
+            return !nonTextTypes.has((node.getAttribute('type') || 'text').toLowerCase());
+          }
+          return false;
+        };
+        let target = null;
+        if (isEditable(hit)) {
+          target = hit;
+        } else {
+          const lbl = hit.closest('label');
+          if (lbl && isEditable(lbl.control)) {
+            target = lbl.control;
+          } else {
+            const container = hit.closest('div, span, p, li, section');
+            if (container) {
+              const inputs = Array.from(container.querySelectorAll('input, textarea, [contenteditable="true"]')).filter(isEditable);
+              if (inputs.length === 1) {
+                const r = inputs[0].getBoundingClientRect();
+                if (px >= r.left - 12 && px <= r.right + 12 && py >= r.top - 12 && py <= r.bottom + 12) {
+                  target = inputs[0];
+                }
+              }
+            }
+          }
+        }
+        if (!target) return false;
+        target.focus();
+        return document.activeElement === target;
+      }, { px: x, py: y })
+      .catch(() => false);
+    if (focusedFallback) {
+      focus = await inspectFocusedElement();
+    }
+    return focus;
+  };
 
   const notifyWaiters = (outcome) => {
     for (const w of [...waiters]) {
@@ -538,6 +759,10 @@ export async function startRemoteHandoff({
 
     if (cdp) {
       await cdp.send('Page.stopScreencast').catch(() => {});
+      if (emulationApplied) {
+        await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+        emulationApplied = false;
+      }
       await cdp.detach().catch(() => {});
     }
     if (viewportChanged && originalViewport && typeof page.setViewportSize === 'function') {
@@ -551,7 +776,18 @@ export async function startRemoteHandoff({
         activeSocket.destroy();
       }
     }
-    await new Promise((r) => server.close(r));
+    await new Promise((r) => {
+      const done = () => {
+        clearTimeout(forceTimer);
+        r();
+      };
+      const forceTimer = setTimeout(() => {
+        server.closeAllConnections?.();
+        done();
+      }, 300);
+      server.close(done);
+      server.closeIdleConnections?.();
+    });
     if (tunnel) {
       await tunnel.close().catch(() => {});
     }
@@ -606,7 +842,8 @@ export async function startRemoteHandoff({
       void pushFreshFrame();
     }
 
-    const decode = createWsFrameDecoder(async ({ opcode, payload }) => {
+    let eventQueue = Promise.resolve();
+    const handleWsFrame = async ({ opcode, payload }) => {
       if (opcode === 0x8) {
         if (activeSocket === socket) activeSocket = null;
         socket.end();
@@ -625,7 +862,9 @@ export async function startRemoteHandoff({
         return;
       }
 
-      const vp = page.viewportSize() || viewport;
+      const vp = emulationApplied
+        ? activeViewport
+        : lastFrameViewport || page.viewportSize() || activeViewport;
       if (ev.type === 'click') {
         const pt = scaleNormalizedPoint(ev.x, ev.y, vp.width, vp.height);
         await cdp.send('Input.dispatchMouseEvent', {
@@ -647,6 +886,10 @@ export async function startRemoteHandoff({
           button: 'left',
           clickCount: 1,
         }).catch(() => {});
+        await waitBrief(40);
+        const focus = await ensureFocusAtPoint(pt.x, pt.y);
+        sendToClient({ type: 'focus', ...focus });
+        await pushFreshFrame();
       } else if (ev.type === 'wheel') {
         const pt = scaleNormalizedPoint(ev.x, ev.y, vp.width, vp.height);
         await cdp.send('Input.dispatchMouseEvent', {
@@ -658,39 +901,84 @@ export async function startRemoteHandoff({
         }).catch(() => {});
       } else if (ev.type === 'insertText' && typeof ev.text === 'string' && ev.text) {
         await cdp.send('Input.insertText', { text: ev.text }).catch(() => {});
+        await waitBrief(40);
+        await pushFreshFrame();
       } else if (ev.type === 'key' && KEY_CODES[ev.key]) {
         const def = KEY_CODES[ev.key];
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...def }).catch(() => {});
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...def }).catch(() => {});
+        await waitBrief(40);
+        const focus = await inspectFocusedElement();
+        sendToClient({ type: 'focus', ...focus });
+        await pushFreshFrame();
       } else if (ev.type === 'viewport') {
-        if (typeof page.setViewportSize === 'function') {
-          let nextVp;
-          if (ev.mode === 'desktop') {
-            nextVp = originalViewport || { width: 1280, height: 720 };
-          } else {
-            const w = Math.min(640, Math.max(320, Math.round(Number(ev.width) || 390)));
-            const h = Math.min(900, Math.max(420, Math.round(Number(ev.height) || 600)));
-            nextVp = { width: w, height: h };
+        if (ev.mode === 'desktop') {
+          if (emulationApplied && cdp) {
+            await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+            emulationApplied = false;
           }
-          const cur = page.viewportSize();
-          if (!cur || cur.width !== nextVp.width || cur.height !== nextVp.height) {
-            await page.setViewportSize(nextVp).catch(() => {});
-            viewportChanged =
-              !originalViewport ||
-              nextVp.width !== originalViewport.width ||
-              nextVp.height !== originalViewport.height;
-            if (cdp) {
-              await cdp.send('Page.stopScreencast').catch(() => {});
-              await cdp
-                .send('Page.startScreencast', {
-                  format: 'jpeg',
-                  quality: 82,
-                  maxWidth: Math.min(1600, Math.max(nextVp.width * 2, 1280)),
-                  maxHeight: Math.min(1600, Math.max(nextVp.height * 2, 900)),
-                })
-                .catch(() => {});
-              await pushFreshFrame();
+          if (viewportChanged && originalViewport && typeof page.setViewportSize === 'function') {
+            await page.setViewportSize(originalViewport).catch(() => {});
+            viewportChanged = false;
+          }
+          activeViewport = originalViewport || viewport;
+          lastFrameViewport = null;
+          if (cdp) {
+            await cdp.send('Page.stopScreencast').catch(() => {});
+            await cdp
+              .send('Page.startScreencast', {
+                format: 'jpeg',
+                quality: 82,
+                maxWidth: Math.min(1600, Math.max(activeViewport.width, 1280)),
+                maxHeight: Math.min(1600, Math.max(activeViewport.height, 900)),
+              })
+              .catch(() => {});
+            await waitBrief(50);
+            await pushFreshFrame();
+          }
+        } else {
+          const w = Math.min(640, Math.max(320, Math.round(Number(ev.width) || 390)));
+          const h = Math.min(900, Math.max(420, Math.round(Number(ev.height) || 600)));
+          const nextVp = { width: w, height: h };
+          const alreadySame =
+            emulationApplied && activeViewport.width === nextVp.width && activeViewport.height === nextVp.height;
+          if (!alreadySame && cdp) {
+            let appliedViaEmulation = false;
+            try {
+              await cdp.send('Emulation.setDeviceMetricsOverride', {
+                width: nextVp.width,
+                height: nextVp.height,
+                deviceScaleFactor: 1,
+                mobile: true,
+              });
+              appliedViaEmulation = true;
+            } catch {
+              appliedViaEmulation = false;
             }
+            if (appliedViaEmulation) {
+              emulationApplied = true;
+              activeViewport = nextVp;
+              lastFrameViewport = nextVp;
+            } else if (typeof page.setViewportSize === 'function') {
+              await page.setViewportSize(nextVp).catch(() => {});
+              viewportChanged =
+                !originalViewport ||
+                nextVp.width !== originalViewport.width ||
+                nextVp.height !== originalViewport.height;
+              activeViewport = page.viewportSize() || nextVp;
+              lastFrameViewport = null;
+            }
+            await cdp.send('Page.stopScreencast').catch(() => {});
+            await cdp
+              .send('Page.startScreencast', {
+                format: 'jpeg',
+                quality: 82,
+                maxWidth: Math.min(1600, Math.max(nextVp.width, 800)),
+                maxHeight: Math.min(1600, Math.max(nextVp.height, 900)),
+              })
+              .catch(() => {});
+            await waitBrief(60);
+            await pushFreshFrame();
           }
         }
       } else if (ev.type === 'reload') {
@@ -700,6 +988,10 @@ export async function startRemoteHandoff({
       } else if (ev.type === 'finish') {
         await cleanup({ status: 'completed' });
       }
+    };
+
+    const decode = createWsFrameDecoder((frame) => {
+      eventQueue = eventQueue.then(() => handleWsFrame(frame)).catch(() => {});
     });
 
     socket.on('data', decode);
@@ -735,7 +1027,13 @@ export async function startRemoteHandoff({
     }
 
     cdp = await page.context().newCDPSession(page);
-    cdp.on('Page.screencastFrame', ({ data, sessionId }) => {
+    cdp.on('Page.screencastFrame', ({ data, sessionId, metadata }) => {
+      if (metadata && metadata.deviceWidth > 0 && metadata.deviceHeight > 0) {
+        lastFrameViewport = {
+          width: Math.round(metadata.deviceWidth),
+          height: Math.round(metadata.deviceHeight),
+        };
+      }
       lastFrameData = data;
       sendToClient({ type: 'frame', data });
       void cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});

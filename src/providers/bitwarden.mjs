@@ -498,21 +498,16 @@ export async function ensureBitwardenSessionOnStartup({
   }
 }
 
-export async function fetchBitwardenPassword(entry, context = {}) {
-  const lookup = entry?.itemId || entry?.name;
-  if (!lookup) {
-    throw new Error('Bitwarden entry is missing itemId; re-run `sync-bitwarden`.');
-  }
-  const {
-    lang = 'en',
-    notify = true,
-    interactiveUnlock = true,
-    timeoutSeconds,
-  } = context;
-
-  const bwBin = findBwBinary();
-
-  // If a startup unlock dialog is currently open, wait for it before checking status or prompting again.
+async function ensureBitwardenEnvAsync({
+  bwBin,
+  itemLabel = 'Bitwarden',
+  lang = 'en',
+  notify = true,
+  interactiveUnlock = true,
+  allowManualHandoff = false,
+  timeoutSeconds,
+} = {}) {
+  // If an unlock dialog is currently open, wait for it before checking status or prompting again.
   if (inFlightUnlock) {
     await inFlightUnlock.catch(() => null);
   }
@@ -544,12 +539,11 @@ export async function fetchBitwardenPassword(entry, context = {}) {
     }
 
     const msg = getMessages(lang);
-    const itemLabel = entry?.name || lookup;
     inFlightUnlock = runInteractiveUnlock({
       bwBin,
       promptText: msg.bwUnlockPrompt(itemLabel),
       notifyText: msg.bwUnlockNotify(itemLabel),
-      manualButtonLabel: msg.bwUnlockManual,
+      manualButtonLabel: allowManualHandoff ? msg.bwUnlockManual : null,
       cancelButtonLabel: msg.bwUnlockCancel,
       lang,
       notify,
@@ -563,6 +557,86 @@ export async function fetchBitwardenPassword(entry, context = {}) {
       inFlightUnlock = null;
     }
   }
+
+  return env;
+}
+
+export async function syncBitwardenAsync({
+  folderName = DEFAULT_BITWARDEN_FOLDER,
+  jsonOutPath,
+  merge = true,
+  lang = 'en',
+  notify = true,
+  interactiveUnlock = true,
+  timeoutSeconds,
+} = {}) {
+  if (!jsonOutPath) {
+    throw new Error('jsonOutPath is required to sync Bitwarden credentials.');
+  }
+  const bwBin = findBwBinary();
+  const env = await ensureBitwardenEnvAsync({
+    bwBin,
+    itemLabel: `Bitwarden (${folderName})`,
+    lang,
+    notify,
+    interactiveUnlock,
+    allowManualHandoff: false,
+    timeoutSeconds,
+  });
+
+  await runCliAsync(bwBin, ['sync'], { env, timeout: 45000 });
+  const foldersRaw = await runCliAsync(bwBin, ['list', 'folders'], { env, timeout: 30000 });
+  const folders = JSON.parse(foldersRaw);
+  const folderId = resolveFolderId(folders, folderName);
+  const itemsRaw = await runCliAsync(bwBin, ['list', 'items', '--folderid', folderId], { env, timeout: 30000 });
+  const items = JSON.parse(itemsRaw);
+
+  const indexEntries = buildBitwardenIndexEntries(items);
+  if (indexEntries.length === 0) {
+    throw new Error(`No login items with valid URLs found in Bitwarden folder "${folderName}".`);
+  }
+
+  const mergedEntries = saveCredentialIndex({
+    jsonOutPath,
+    provider: 'bitwarden',
+    meta: { folder: folderName },
+    entries: indexEntries,
+    merge,
+  });
+
+  const hosts = Array.from(new Set(indexEntries.flatMap((e) => e.hosts || [])));
+  return {
+    provider: 'bitwarden',
+    scope: folderName,
+    syncedCount: indexEntries.length,
+    totalEntries: mergedEntries.length,
+    hosts,
+    autoLoginEntries: indexEntries,
+  };
+}
+
+export async function fetchBitwardenPassword(entry, context = {}) {
+  const lookup = entry?.itemId || entry?.name;
+  if (!lookup) {
+    throw new Error('Bitwarden entry is missing itemId; re-run `sync-bitwarden`.');
+  }
+  const {
+    lang = 'en',
+    notify = true,
+    interactiveUnlock = true,
+    timeoutSeconds,
+  } = context;
+
+  const bwBin = findBwBinary();
+  const env = await ensureBitwardenEnvAsync({
+    bwBin,
+    itemLabel: entry?.name || lookup,
+    lang,
+    notify,
+    interactiveUnlock,
+    allowManualHandoff: true,
+    timeoutSeconds,
+  });
 
   const password = (await runCliAsync(bwBin, ['get', 'password', lookup], { env, timeout: 30000 })).replace(/[\r\n]+$/, '');
   if (!password) {

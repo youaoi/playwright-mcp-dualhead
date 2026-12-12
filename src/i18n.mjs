@@ -36,6 +36,9 @@ const MESSAGES = {
     remoteBusyBody: 'Another browser window already claimed this remote session.',
     remoteViewDesktop: 'PC View',
     remoteViewMobile: 'Mobile View',
+    remoteFocusPrefix: 'Focused:',
+    remoteInputFieldFallback: 'Input field',
+    remoteTapFieldHint: 'Tap a field above, then type here...',
   },
   ja: {
     bannerPending: (reason) =>
@@ -74,6 +77,9 @@ const MESSAGES = {
     remoteBusyBody: 'すでに別のブラウザがこのリモートセッションに接続しています。',
     remoteViewDesktop: 'PC表示',
     remoteViewMobile: 'スマホ表示',
+    remoteFocusPrefix: '入力中:',
+    remoteInputFieldFallback: '入力欄',
+    remoteTapFieldHint: '上の入力欄をタップしてからここで入力...',
   },
 };
 

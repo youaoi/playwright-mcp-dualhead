@@ -168,6 +168,70 @@ export function syncOnePassword({
   return { autoLoginEntries: indexEntries, totalEntries: mergedEntries.length };
 }
 
+export async function syncOnePasswordAsync({
+  vault = DEFAULT_OP_VAULT,
+  allVaults = false,
+  jsonOutPath,
+  merge = true,
+} = {}) {
+  if (!jsonOutPath) {
+    throw new Error('jsonOutPath is required to sync 1Password credentials.');
+  }
+  const opBin = findOpBinary();
+  const env = getOpEnv();
+
+  const listArgs = ['item', 'list', '--categories', 'Login', '--format', 'json'];
+  if (!allVaults && vault) {
+    listArgs.push('--vault', vault);
+  }
+
+  const listJson = await runCliAsync(opBin, listArgs, { env, timeout: 60000 });
+  const summaryItems = JSON.parse(listJson);
+  if (!Array.isArray(summaryItems) || summaryItems.length === 0) {
+    throw new Error(
+      allVaults
+        ? 'No Login items found in 1Password.'
+        : `No Login items found in 1Password vault "${vault}".`,
+    );
+  }
+
+  // Fetch item metadata without `--reveal`, so passwords are never retrieved or persisted during sync.
+  const detailsRaw = await runCliAsync(opBin, ['item', 'get', '-', '--format', 'json'], {
+    env,
+    input: listJson,
+    timeout: 60000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+
+  const detailedItems = parseJsonObjects(detailsRaw);
+  const indexEntries = buildOnePasswordIndexEntries(detailedItems);
+  if (indexEntries.length === 0) {
+    throw new Error(
+      allVaults
+        ? 'No 1Password Login items with valid http(s) URLs found.'
+        : `No 1Password Login items with valid http(s) URLs found in vault "${vault}".`,
+    );
+  }
+
+  const mergedEntries = saveCredentialIndex({
+    jsonOutPath,
+    provider: '1password',
+    meta: allVaults ? { opScope: 'all' } : { opVault: vault },
+    entries: indexEntries,
+    merge,
+  });
+
+  const hosts = Array.from(new Set(indexEntries.flatMap((e) => e.hosts || [])));
+  return {
+    provider: '1password',
+    scope: allVaults ? 'all' : vault,
+    syncedCount: indexEntries.length,
+    totalEntries: mergedEntries.length,
+    hosts,
+    autoLoginEntries: indexEntries,
+  };
+}
+
 export async function fetchOnePasswordPassword(entry) {
   const lookup = entry?.itemId || entry?.name;
   if (!lookup) {

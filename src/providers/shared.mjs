@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -135,12 +135,53 @@ export function mergeEntriesByProvider(existingContent, provider, newEntries) {
   return [...existingEntries, ...newEntries];
 }
 
+export function readCredentialIndexMeta(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { folder: null, opVault: null, opScope: null, providers: [], hosts: [] };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+    const providers = Array.from(
+      new Set(
+        entries
+          .map((e) => (e?.provider ? String(e.provider).toLowerCase() : e?.itemId ? 'bitwarden' : ''))
+          .filter(Boolean),
+      ),
+    );
+    const hosts = Array.from(
+      new Set(entries.flatMap((e) => (Array.isArray(e?.hosts) ? e.hosts.map((h) => String(h).toLowerCase()) : []))),
+    );
+    return {
+      folder: typeof parsed?.folder === 'string' && parsed.folder.trim() ? parsed.folder.trim() : null,
+      opVault: typeof parsed?.opVault === 'string' && parsed.opVault.trim() ? parsed.opVault.trim() : null,
+      opScope: typeof parsed?.opScope === 'string' && parsed.opScope.trim() ? parsed.opScope.trim() : null,
+      providers,
+      hosts,
+    };
+  } catch {
+    return { folder: null, opVault: null, opScope: null, providers: [], hosts: [] };
+  }
+}
+
 export function saveCredentialIndex({ jsonOutPath, provider, meta = {}, entries, merge = true }) {
   const existing = merge && fs.existsSync(jsonOutPath) ? fs.readFileSync(jsonOutPath, 'utf8') : '';
   const mergedEntries = merge ? mergeEntriesByProvider(existing, provider, entries) : entries;
+  let preservedMeta = {};
+  if (merge && existing) {
+    try {
+      const prev = JSON.parse(existing);
+      if (typeof prev?.folder === 'string') preservedMeta.folder = prev.folder;
+      if (typeof prev?.opVault === 'string') preservedMeta.opVault = prev.opVault;
+      if (typeof prev?.opScope === 'string') preservedMeta.opScope = prev.opScope;
+    } catch {
+      preservedMeta = {};
+    }
+  }
   const payload = {
     version: 2,
     updatedAt: new Date().toISOString(),
+    ...preservedMeta,
     ...meta,
     entries: mergedEntries,
   };
@@ -169,12 +210,63 @@ export function findCliBinary(envVar, binaryName, extraPaths = []) {
   return null;
 }
 
-export async function runCliAsync(bin, args, { env = process.env, timeout = 30000 } = {}) {
+export async function runCliAsync(
+  bin,
+  args,
+  { env = process.env, timeout = 30000, input, maxBuffer = 4 * 1024 * 1024 } = {},
+) {
+  if (input !== undefined) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        child.kill('SIGKILL');
+        reject(new Error(`Command timed out after ${timeout}ms: ${bin} ${args.join(' ')}`));
+      }, timeout);
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+        if (Buffer.byteLength(stdout, 'utf8') > maxBuffer) {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            child.kill('SIGKILL');
+            reject(new Error(`Command output exceeded maxBuffer (${maxBuffer} bytes)`));
+          }
+        }
+      });
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk;
+      });
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code !== 0) {
+          reject(new Error(stderr.trim() || `Command exited with code ${code}`));
+          return;
+        }
+        resolve(stdout);
+      });
+      child.stdin.end(String(input), 'utf8');
+    });
+  }
   const { stdout } = await execFileAsync(bin, args, {
     encoding: 'utf8',
     env,
     timeout,
-    maxBuffer: 1024 * 1024,
+    maxBuffer,
   });
   return stdout;
 }

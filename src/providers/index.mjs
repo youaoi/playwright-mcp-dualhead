@@ -1,6 +1,11 @@
-import { fetchOnePasswordPassword } from './1password.mjs';
-import { fetchBitwardenPassword } from './bitwarden.mjs';
-import { loadSecretsFile, resolveSecretFromEnvMap } from './shared.mjs';
+import { DEFAULT_OP_VAULT, fetchOnePasswordPassword, syncOnePasswordAsync } from './1password.mjs';
+import { DEFAULT_BITWARDEN_FOLDER, fetchBitwardenPassword, syncBitwardenAsync } from './bitwarden.mjs';
+import {
+  findCliBinary,
+  loadSecretsFile,
+  readCredentialIndexMeta,
+  resolveSecretFromEnvMap,
+} from './shared.mjs';
 
 function getActiveSecretsMap({ secrets, secretsPath } = {}) {
   const fromFile = secretsPath ? loadSecretsFile(secretsPath) : {};
@@ -49,4 +54,109 @@ export async function resolveEntryPassword(entry, context = {}) {
     return fetchBitwardenPassword(entry, context);
   }
   throw new Error(`Unsupported credential provider "${provider}" for entry "${entry?.name || 'unknown'}".`);
+}
+
+/**
+ * Determine which credential provider(s) should be synced when provider is "auto".
+ */
+export function resolveSyncTargets({ provider = 'auto', meta, hasBw = false, hasOp = false } = {}) {
+  const normalized = String(provider || 'auto').trim().toLowerCase();
+  if (normalized === 'bitwarden' || normalized === '1password') {
+    return [normalized];
+  }
+  if (normalized !== 'auto') {
+    throw new Error(`Unsupported provider "${provider}". Use "auto", "bitwarden", or "1password".`);
+  }
+  const fromMeta = [];
+  if (meta?.providers?.includes('bitwarden') || meta?.folder) fromMeta.push('bitwarden');
+  if (meta?.providers?.includes('1password') || meta?.opVault || meta?.opScope) fromMeta.push('1password');
+  if (fromMeta.length > 0) return fromMeta;
+
+  const detected = [];
+  if (hasBw) detected.push('bitwarden');
+  if (hasOp) detected.push('1password');
+  return detected;
+}
+
+/**
+ * Refresh the password-free credential metadata index on demand from Bitwarden and/or 1Password.
+ */
+export async function syncCredentialsIndex({
+  jsonOutPath,
+  provider = 'auto',
+  folder,
+  vault,
+  allVaults = false,
+  lang = 'en',
+  notify = true,
+  interactiveUnlock = true,
+  timeoutSeconds,
+  syncBitwardenFn = syncBitwardenAsync,
+  syncOnePasswordFn = syncOnePasswordAsync,
+} = {}) {
+  if (!jsonOutPath) {
+    throw new Error('Credentials index path is not configured (start with --credentials-file <path>).');
+  }
+
+  const prevMeta = readCredentialIndexMeta(jsonOutPath);
+  const targets = resolveSyncTargets({
+    provider,
+    meta: prevMeta,
+    hasBw: Boolean(findCliBinary('BW_BIN', 'bw')),
+    hasOp: Boolean(findCliBinary('OP_BIN', 'op')),
+  });
+  if (targets.length === 0) {
+    throw new Error('No supported password manager CLI found (install Bitwarden CLI `bw` or 1Password CLI `op`).');
+  }
+
+  const results = [];
+  const errors = [];
+  for (const target of targets) {
+    try {
+      if (target === 'bitwarden') {
+        const folderName = folder || prevMeta.folder || DEFAULT_BITWARDEN_FOLDER;
+        const res = await syncBitwardenFn({
+          folderName,
+          jsonOutPath,
+          merge: true,
+          lang,
+          notify,
+          interactiveUnlock,
+          timeoutSeconds,
+        });
+        results.push(res);
+      } else if (target === '1password') {
+        const useAll = Boolean(allVaults || (!vault && prevMeta.opScope === 'all'));
+        const vaultName = vault || prevMeta.opVault || DEFAULT_OP_VAULT;
+        const res = await syncOnePasswordFn({
+          vault: vaultName,
+          allVaults: useAll,
+          jsonOutPath,
+          merge: true,
+        });
+        results.push(res);
+      }
+    } catch (err) {
+      errors.push({ provider: target, message: err.message });
+    }
+  }
+
+  if (results.length === 0) {
+    throw new Error(errors.map((e) => `${e.provider}: ${e.message}`).join('; ') || 'Credential sync failed.');
+  }
+
+  const nextMeta = readCredentialIndexMeta(jsonOutPath);
+  const prevSet = new Set(prevMeta.hosts);
+  const nextSet = new Set(nextMeta.hosts);
+  const addedHosts = nextMeta.hosts.filter((h) => !prevSet.has(h));
+  const removedHosts = prevMeta.hosts.filter((h) => !nextSet.has(h));
+
+  return {
+    results,
+    errors,
+    totalEntries: results[results.length - 1]?.totalEntries ?? 0,
+    hosts: nextMeta.hosts,
+    addedHosts,
+    removedHosts,
+  };
 }

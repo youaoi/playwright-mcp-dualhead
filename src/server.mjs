@@ -22,7 +22,7 @@ import {
   selectCredentialEntry,
 } from './auto-login.mjs';
 import { ensureBitwardenSessionOnStartup } from './providers/bitwarden.mjs';
-import { resolveEntryPassword, resolveEntryUsername } from './providers/index.mjs';
+import { resolveEntryPassword, resolveEntryUsername, syncCredentialsIndex } from './providers/index.mjs';
 import {
   checkGuiAvailability,
   clampWaitTimeoutSeconds,
@@ -81,7 +81,7 @@ const HANDOFF_TOOL = {
 const AUTO_LOGIN_TOOL = {
   name: 'browser_auto_login',
   description:
-    'ALWAYS call this FIRST when a navigated page requires login instead of asking the user for passwords in chat or giving up. Matches the active tab hostname against configured Bitwarden/1Password metadata and fills credentials on demand without storing plaintext passwords on disk. If no saved credentials match or a CAPTCHA/2FA challenge appears, this tool AUTOMATICALLY falls back to `handoff_to_human` (opening a local browser window and/or issuing a one-time mobile remote URL). If the response says "Remote Handoff Ready" or "In Progress", stop calling tools, show any returned URL verbatim to the user, and wait for them to finish and click "Done & Close".',
+    'ALWAYS call this FIRST when a navigated page requires login instead of asking the user for passwords in chat or giving up. Matches the active tab hostname against configured Bitwarden/1Password metadata and fills credentials on demand without storing plaintext passwords on disk. If the user just added a new account to Bitwarden/1Password, call `sync_credentials` first so the index includes it. If no saved credentials match or a CAPTCHA/2FA challenge appears, this tool AUTOMATICALLY falls back to `handoff_to_human` (opening a local browser window and/or issuing a one-time mobile remote URL). If the response says "Remote Handoff Ready" or "In Progress", stop calling tools, show any returned URL verbatim to the user, and wait for them to finish and click "Done & Close".',
   inputSchema: {
     type: 'object',
     properties: {
@@ -112,9 +112,46 @@ const AUTO_LOGIN_TOOL = {
   },
 };
 
+const SYNC_CREDENTIALS_TOOL = {
+  name: 'sync_credentials',
+  description:
+    'Refresh the password-free auto-login metadata index from Bitwarden and/or 1Password on demand. Call this whenever the user says they added or updated login credentials in Bitwarden/1Password (or before retrying `browser_auto_login` when expected credentials were missing). Never stores or returns plaintext passwords; returns only synced counts and hostnames.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      provider: {
+        type: 'string',
+        enum: ['auto', 'bitwarden', '1password'],
+        description: 'Which password manager to sync (default: "auto", inferred from existing index or installed CLI).',
+      },
+      folder: {
+        type: 'string',
+        description: 'Optional Bitwarden folder name override (defaults to previously synced folder or "For Playwright MCP").',
+      },
+      vault: {
+        type: 'string',
+        description: 'Optional 1Password vault name override (defaults to previously synced vault or "For Playwright MCP").',
+      },
+      waitTimeoutSeconds: {
+        type: 'integer',
+        minimum: 5,
+        maximum: 45,
+        description: 'Optional timeout (seconds) if Bitwarden needs interactive unlock on macOS.',
+      },
+    },
+    additionalProperties: false,
+  },
+  annotations: {
+    title: 'Sync Bitwarden / 1Password credential index',
+    readOnlyHint: false,
+    destructiveHint: false,
+    openWorldHint: false,
+  },
+};
+
 export function buildServerInstructions({ credentialsEnabled = false, handoffMode = 'local' } = {}) {
   const loginStep = credentialsEnabled
-    ? 'When a page redirects to a login screen, call `browser_auto_login` FIRST. Never ask the user for passwords in chat. If no credentials match or 2FA/CAPTCHA blocks login, `browser_auto_login` automatically starts human handoff.'
+    ? 'When a page redirects to a login screen, call `browser_auto_login` FIRST. Never ask the user for passwords in chat. If the user says they just added/updated credentials in Bitwarden/1Password (or expected credentials are not found), call `sync_credentials` first and then `browser_auto_login`. If no credentials match or 2FA/CAPTCHA blocks login, `browser_auto_login` automatically starts human handoff.'
     : 'When a page requires login, 2FA, CAPTCHA, or human approval, call `handoff_to_human`.';
   const handoffSummary =
     handoffMode === 'auto'
@@ -573,7 +610,7 @@ async function createDualheadRuntime(options = {}) {
     frontendServer.setRequestHandler(ListToolsRequestSchema, async () => {
       const list = await client.listTools();
       const tools = [...(list.tools || [])];
-      const extraTools = credentialsEnabled ? [AUTO_LOGIN_TOOL, HANDOFF_TOOL] : [HANDOFF_TOOL];
+      const extraTools = credentialsEnabled ? [AUTO_LOGIN_TOOL, SYNC_CREDENTIALS_TOOL, HANDOFF_TOOL] : [HANDOFF_TOOL];
       for (const extra of extraTools) {
         if (!tools.some((t) => t.name === extra.name)) {
           tools.push(extra);
@@ -616,6 +653,74 @@ async function createDualheadRuntime(options = {}) {
           targetOverride: args.target,
           remoteConfig,
         });
+      }
+
+      if (name === SYNC_CREDENTIALS_TOOL.name) {
+        if (!credentialsEnabled) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: '### Error\nCredentials integration is not enabled (start with --credentials-file <path>).',
+              },
+            ],
+            isError: true,
+          };
+        }
+        try {
+          const syncRes = await syncCredentialsIndex({
+            jsonOutPath: resolvedCredentialsPath,
+            provider: args.provider || 'auto',
+            folder: args.folder,
+            vault: args.vault,
+            lang,
+            notify,
+            timeoutSeconds: args.waitTimeoutSeconds ?? defaultWaitTimeoutSeconds,
+          });
+          const summaryLines = syncRes.results.map(
+            (r) => `- ${r.provider} (${r.scope}): ${r.syncedCount} item(s)`,
+          );
+          if (syncRes.errors.length > 0) {
+            for (const err of syncRes.errors) {
+              summaryLines.push(`- ${err.provider}: failed (${err.message})`);
+            }
+          }
+          const addedLine =
+            syncRes.addedHosts.length > 0
+              ? `Added hosts: ${syncRes.addedHosts.join(', ')}`
+              : 'Added hosts: (none)';
+          const allHostsLine =
+            syncRes.hosts.length > 0 ? `Indexed hosts (${syncRes.hosts.length}): ${syncRes.hosts.join(', ')}` : '';
+          return {
+            content: [
+              {
+                type: 'text',
+                text: [
+                  '### Credentials Synced',
+                  ...summaryLines,
+                  `Total indexed entries: ${syncRes.totalEntries}`,
+                  addedLine,
+                  allHostsLine,
+                  '',
+                  'Next step for assistant: You can now call `browser_auto_login` on a matching login page.',
+                ]
+                  .filter(Boolean)
+                  .join('\n'),
+              },
+            ],
+            isError: false,
+          };
+        } catch (err) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `### Error\nFailed to sync credentials: ${err.message}`,
+              },
+            ],
+            isError: true,
+          };
+        }
       }
 
       if (name === AUTO_LOGIN_TOOL.name) {
@@ -671,7 +776,7 @@ async function createDualheadRuntime(options = {}) {
               storagePath: storageStatePath,
               lang,
               notify,
-              reasonMessage: selection.error,
+              reasonMessage: `${selection.error} (If you just added credentials to Bitwarden/1Password, call \`sync_credentials\` first.)`,
               bannerReason: msg.defaultLoginReason,
               waitTimeoutSeconds: waitSec,
               handoffMode: resolvedHandoffMode,

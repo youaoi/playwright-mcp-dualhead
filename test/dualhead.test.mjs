@@ -40,7 +40,12 @@ import {
   entryNeedsBitwardenUnlock,
   parseMacUnlockDialogOutput,
 } from '../src/providers/bitwarden.mjs';
-import { resolveEntryPassword, resolveEntryUsername } from '../src/providers/index.mjs';
+import {
+  resolveEntryPassword,
+  resolveEntryUsername,
+  resolveSyncTargets,
+  syncCredentialsIndex,
+} from '../src/providers/index.mjs';
 import {
   mergeEntriesByProvider,
   parseJsonObjects,
@@ -527,8 +532,8 @@ function connectWsClient(port, wsPath) {
 
     const decode = createWsFrameDecoder((frame) => {
       frames.push(frame);
-      while (frameWaiters.length > 0) {
-        const w = frameWaiters.shift();
+      const pending = frameWaiters.splice(0);
+      for (const w of pending) {
         w(frame);
       }
     });
@@ -649,6 +654,9 @@ test('startRemoteHandoff serves one-time UI, streams screencast, dispatches CDP 
       pageHandlers.delete(ev);
     },
     async reload() {},
+    async evaluate() {
+      return { isInput: true, inputType: 'password', label: 'Password' };
+    },
   };
 
   let clientConnectedHook = 0;
@@ -702,21 +710,23 @@ test('startRemoteHandoff serves one-time UI, streams screencast, dispatches CDP 
     assert.equal(ws2Close.payload.readUInt16BE(0), 4001);
 
     ws1.sendJson({ type: 'click', x: 0.5, y: 0.25 });
-    ws1.sendJson({ type: 'viewport', mode: 'mobile', width: 390, height: 600 });
-    await new Promise((r) => setTimeout(r, 40));
-    assert.deepEqual(currentVp, { width: 390, height: 600 });
+    const focusFrame = await ws1.waitForFrame((f) => {
+      if (f.opcode !== 0x1) return false;
+      const j = JSON.parse(f.payload.toString('utf8'));
+      return j.type === 'focus' && j.isInput === true;
+    });
+    assert.equal(JSON.parse(focusFrame.payload.toString('utf8')).label, 'Password');
 
+    ws1.sendJson({ type: 'viewport', mode: 'mobile', width: 390, height: 600 });
     ws1.sendJson({ type: 'click', x: 0.5, y: 0.5 });
     ws1.sendJson({ type: 'insertText', text: '123456' });
     ws1.sendJson({ type: 'key', key: 'Enter' });
-    await new Promise((r) => setTimeout(r, 40));
-
     ws1.sendJson({ type: 'finish' });
     const closedFrame = await ws1.waitForFrame((f) => {
       if (f.opcode !== 0x1) return false;
       const j = JSON.parse(f.payload.toString('utf8'));
       return j.type === 'closed';
-    });
+    }, 3000);
     assert.ok(closedFrame);
     assert.equal(handle.isFinished, true);
     const outcome = await handle.waitForProgress(5);
@@ -724,6 +734,16 @@ test('startRemoteHandoff serves one-time UI, streams screencast, dispatches CDP 
     assert.equal(persistedCalls, 1);
     assert.deepEqual(currentVp, { width: 1280, height: 800 });
 
+    assert.ok(
+      cdpCalls.some(
+        (c) =>
+          c.method === 'Emulation.setDeviceMetricsOverride' &&
+          c.params.width === 390 &&
+          c.params.height === 600 &&
+          c.params.mobile === true,
+      ),
+    );
+    assert.ok(cdpCalls.some((c) => c.method === 'Emulation.clearDeviceMetricsOverride'));
     assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed' && c.params.x === 640 && c.params.y === 200));
     assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed' && c.params.x === 195 && c.params.y === 300));
     assert.ok(cdpCalls.some((c) => c.method === 'Input.insertText' && c.params.text === '123456'));
@@ -834,6 +854,7 @@ test('startHttpMcpServer preserves browser tabs across separate MCP sessions and
     assert.ok(init1.sessionId);
     assert.match(init1.data?.result?.instructions || '', /handoff_to_human/);
     assert.match(buildServerInstructions({ credentialsEnabled: true, handoffMode: 'auto' }), /browser_auto_login/);
+    assert.match(buildServerInstructions({ credentialsEnabled: true, handoffMode: 'auto' }), /sync_credentials/);
     assert.match(buildServerInstructions({ credentialsEnabled: true, handoffMode: 'auto' }), /DO NOT poll/);
     await postMcp({ jsonrpc: '2.0', method: 'notifications/initialized' }, init1.sessionId);
 
@@ -872,5 +893,86 @@ test('startHttpMcpServer preserves browser tabs across separate MCP sessions and
     await srv.close();
     demoSite.closeAllConnections?.();
     await new Promise((r) => demoSite.close(r));
+  }
+});
+
+test('resolveSyncTargets and syncCredentialsIndex refresh metadata and report added hosts', async () => {
+  assert.deepEqual(
+    resolveSyncTargets({ provider: 'auto', meta: { providers: ['bitwarden'], folder: 'For Playwright MCP' } }),
+    ['bitwarden'],
+  );
+  assert.deepEqual(
+    resolveSyncTargets({ provider: 'auto', meta: { providers: [] }, hasBw: false, hasOp: true }),
+    ['1password'],
+  );
+  assert.deepEqual(resolveSyncTargets({ provider: 'bitwarden', meta: { providers: ['1password'] } }), ['bitwarden']);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pw-dualhead-sync-'));
+  const indexPath = path.join(tmpDir, 'credentials.json');
+  try {
+    saveCredentialIndex({
+      jsonOutPath: indexPath,
+      provider: 'bitwarden',
+      meta: { folder: 'Custom Folder' },
+      entries: [
+        {
+          provider: 'bitwarden',
+          itemId: 'bw-1',
+          name: 'Existing Site',
+          hosts: ['existing.example.com'],
+          username: 'u1',
+          hasPassword: true,
+        },
+      ],
+      merge: false,
+    });
+
+    let syncedFolder = null;
+    const res = await syncCredentialsIndex({
+      jsonOutPath: indexPath,
+      provider: 'auto',
+      syncBitwardenFn: async ({ folderName, jsonOutPath }) => {
+        syncedFolder = folderName;
+        const nextEntries = [
+          {
+            provider: 'bitwarden',
+            itemId: 'bw-1',
+            name: 'Existing Site',
+            hosts: ['existing.example.com'],
+            username: 'u1',
+            hasPassword: true,
+          },
+          {
+            provider: 'bitwarden',
+            itemId: 'bw-2',
+            name: 'CrowdWorks',
+            hosts: ['crowdworks.jp'],
+            username: 'u2',
+            hasPassword: true,
+          },
+        ];
+        const merged = saveCredentialIndex({
+          jsonOutPath,
+          provider: 'bitwarden',
+          meta: { folder: folderName },
+          entries: nextEntries,
+          merge: true,
+        });
+        return {
+          provider: 'bitwarden',
+          scope: folderName,
+          syncedCount: nextEntries.length,
+          totalEntries: merged.length,
+          hosts: ['existing.example.com', 'crowdworks.jp'],
+        };
+      },
+    });
+
+    assert.equal(syncedFolder, 'Custom Folder');
+    assert.equal(res.totalEntries, 2);
+    assert.deepEqual(res.addedHosts, ['crowdworks.jp']);
+    assert.deepEqual(res.removedHosts, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
