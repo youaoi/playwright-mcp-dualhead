@@ -1,5 +1,13 @@
 import { DEFAULT_OP_VAULT, fetchOnePasswordPassword, syncOnePasswordAsync } from './1password.mjs';
-import { DEFAULT_BITWARDEN_FOLDER, fetchBitwardenPassword, syncBitwardenAsync } from './bitwarden.mjs';
+import {
+  DEFAULT_BITWARDEN_FOLDER,
+  fetchBitwardenPassword,
+  isBitwardenCliAvailable,
+  saveCredentialToBitwardenAsync,
+  syncBitwardenAsync,
+} from './bitwarden.mjs';
+
+export { isBitwardenCliAvailable, saveCredentialToBitwardenAsync };
 import {
   findCliBinary,
   loadSecretsFile,

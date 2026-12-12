@@ -22,7 +22,13 @@ import {
   selectCredentialEntry,
 } from './auto-login.mjs';
 import { ensureBitwardenSessionOnStartup } from './providers/bitwarden.mjs';
-import { resolveEntryPassword, resolveEntryUsername, syncCredentialsIndex } from './providers/index.mjs';
+import {
+  isBitwardenCliAvailable,
+  resolveEntryPassword,
+  resolveEntryUsername,
+  saveCredentialToBitwardenAsync,
+  syncCredentialsIndex,
+} from './providers/index.mjs';
 import {
   checkGuiAvailability,
   clampWaitTimeoutSeconds,
@@ -213,6 +219,15 @@ function formatRemoteResponse(res, reasonMessage, bannerReason) {
   };
 }
 
+function formatBitwardenSaveNote(bitwardenSave) {
+  if (!bitwardenSave) return '';
+  if (bitwardenSave.ok) {
+    const verb = bitwardenSave.action === 'updated' ? 'Overwrote' : 'Created';
+    return `\nBitwarden: ${verb} "${bitwardenSave.name}" (${bitwardenSave.host}) in "${bitwardenSave.folderName}" and synced credential index.`;
+  }
+  return `\nBitwarden: Save failed (${bitwardenSave.error}).`;
+}
+
 async function runHumanHandoff({
   client,
   page,
@@ -227,17 +242,19 @@ async function runHumanHandoff({
   handoffMode = 'local',
   targetOverride,
   remoteConfig = {},
+  credentialSave = null,
 }) {
   const existingRemote = getRemoteHandoffState();
   const seconds = clampWaitTimeoutSeconds(waitTimeoutSeconds);
 
   if (existingRemote.recentCompleted) {
     const snap = await getSnapshotContent(client);
+    const saveNote = formatBitwardenSaveNote(existingRemote.recentCompleted.bitwardenSave);
     return {
       content: [
         {
           type: 'text',
-          text: `### Human Handoff Completed\nRemote handoff action finished and session state is live in headless browser. Current URL: ${page ? page.url() : existingRemote.recentCompleted.url}`,
+          text: `### Human Handoff Completed\nRemote handoff action finished and session state is live in headless browser. Current URL: ${page ? page.url() : existingRemote.recentCompleted.url}${saveNote}`,
         },
         ...snap,
       ],
@@ -249,11 +266,12 @@ async function runHumanHandoff({
     const res = await existingRemote.session.handle.waitForProgress(seconds);
     if (res.status === 'completed') {
       const snap = await getSnapshotContent(client);
+      const saveNote = formatBitwardenSaveNote(res.bitwardenSave);
       return {
         content: [
           {
             type: 'text',
-            text: `### Human Handoff Completed\nRemote handoff finished and session state is live in headless browser. Current URL: ${page ? page.url() : targetUrl}`,
+            text: `### Human Handoff Completed\nRemote handoff finished and session state is live in headless browser. Current URL: ${page ? page.url() : targetUrl}${saveNote}`,
           },
           ...snap,
         ],
@@ -288,6 +306,7 @@ async function runHumanHandoff({
       notifyWebhook: remoteConfig.notifyWebhook,
       storagePath,
       persistStateFn: persistContextStorageState,
+      credentialSave,
       onClientConnect,
     });
   };
@@ -312,11 +331,12 @@ async function runHumanHandoff({
     const res = await remoteHandle.waitForProgress(seconds);
     if (res.status === 'completed') {
       const snap = await getSnapshotContent(client);
+      const saveNote = formatBitwardenSaveNote(res.bitwardenSave);
       return {
         content: [
           {
             type: 'text',
-            text: `### Human Handoff Completed\nRemote handoff finished and session state is live in headless browser. Current URL: ${page ? page.url() : targetUrl}`,
+            text: `### Human Handoff Completed\nRemote handoff finished and session state is live in headless browser. Current URL: ${page ? page.url() : targetUrl}${saveNote}`,
           },
           ...snap,
         ],
@@ -343,6 +363,7 @@ async function runHumanHandoff({
         handoffMode: 'remote',
         targetOverride: 'remote',
         remoteConfig,
+        credentialSave,
       });
     }
     const snap = await getSnapshotContent(client);
@@ -380,6 +401,7 @@ async function runHumanHandoff({
       notify,
       waitForActivity: true,
       waitTimeoutSeconds: seconds,
+      credentialSave,
       onUserActivity: remoteHandle ? () => remoteHandle.cancel() : undefined,
       registerCancel: remoteHandle
         ? (fn) => {
@@ -497,11 +519,12 @@ async function runHumanHandoff({
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
   }
   const snap = await getSnapshotContent(client);
+  const saveNote = formatBitwardenSaveNote(interactiveResult.bitwardenSave);
   return {
     content: [
       {
         type: 'text',
-        text: `### Human Handoff Completed\nHuman action finished and session state was synced back to headless browser. Current URL: ${page ? page.url() : targetUrl}`,
+        text: `### Human Handoff Completed\nHuman action finished and session state was synced back to headless browser. Current URL: ${page ? page.url() : targetUrl}${saveNote}`,
       },
       ...snap,
     ],
@@ -592,6 +615,21 @@ async function createDualheadRuntime(options = {}) {
   await client.connect(clientTransport);
 
   const credentialsEnabled = Boolean(resolvedCredentialsPath);
+  const credentialSaveConfig =
+    credentialsEnabled && isBitwardenCliAvailable()
+      ? {
+          enabled: true,
+          loadEntriesFn: () => loadCredentialEntries(resolvedCredentialsPath),
+          saveFn: (payload) =>
+            saveCredentialToBitwardenAsync({
+              ...payload,
+              jsonOutPath: resolvedCredentialsPath,
+              lang,
+              notify,
+              timeoutSeconds: defaultWaitTimeoutSeconds,
+            }),
+        }
+      : null;
   const serverInstructions = buildServerInstructions({
     credentialsEnabled,
     handoffMode: resolvedHandoffMode,
@@ -652,6 +690,7 @@ async function createDualheadRuntime(options = {}) {
           handoffMode: resolvedHandoffMode,
           targetOverride: args.target,
           remoteConfig,
+          credentialSave: credentialSaveConfig,
         });
       }
 
@@ -761,6 +800,7 @@ async function createDualheadRuntime(options = {}) {
             waitTimeoutSeconds: waitSec,
             handoffMode: resolvedHandoffMode,
             remoteConfig,
+            credentialSave: credentialSaveConfig,
           });
         }
 
@@ -781,6 +821,7 @@ async function createDualheadRuntime(options = {}) {
               waitTimeoutSeconds: waitSec,
               handoffMode: resolvedHandoffMode,
               remoteConfig,
+              credentialSave: credentialSaveConfig,
             });
           }
           return {
@@ -821,6 +862,7 @@ async function createDualheadRuntime(options = {}) {
             waitTimeoutSeconds: waitSec,
             handoffMode: resolvedHandoffMode,
             remoteConfig,
+            credentialSave: credentialSaveConfig,
           });
         }
 

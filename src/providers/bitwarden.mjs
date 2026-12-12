@@ -13,6 +13,7 @@ import {
   formatDotenvValue,
   loadSecretsFile,
   normalizeEnvIdentifier,
+  readCredentialIndexMeta,
   readMacKeychainSecret,
   resolveSecretFromEnvMap,
   runCliAsync,
@@ -612,6 +613,178 @@ export async function syncBitwardenAsync({
     totalEntries: mergedEntries.length,
     hosts,
     autoLoginEntries: indexEntries,
+  };
+}
+
+export function isBitwardenCliAvailable() {
+  return Boolean(findCliBinary('BW_BIN', 'bw'));
+}
+
+export function buildBitwardenCreatePayload({ folderId = null, name, uri, username = '', password }) {
+  return {
+    type: 1,
+    folderId,
+    name: String(name || 'Login'),
+    favorite: false,
+    reprompt: 0,
+    notes: null,
+    fields: [],
+    login: {
+      uris: uri ? [{ match: null, uri: String(uri) }] : [],
+      username: String(username || ''),
+      password: String(password || ''),
+      totp: null,
+    },
+  };
+}
+
+export function applyBitwardenUpdatePayload(existingItem, { uri, username = '', password }) {
+  const updated = structuredClone(existingItem);
+  if (!updated.login || typeof updated.login !== 'object') {
+    updated.login = { uris: [], username: '', password: '', totp: null };
+  }
+  if (username) {
+    updated.login.username = String(username);
+  }
+  updated.login.password = String(password || '');
+  const uris = Array.isArray(updated.login.uris) ? [...updated.login.uris] : [];
+  if (uri) {
+    const targetHost = extractHostsFromUris([uri])[0];
+    const existingHosts = extractHostsFromUris(uris);
+    if (targetHost && !existingHosts.includes(targetHost)) {
+      uris.push({ match: null, uri: String(uri) });
+    }
+  }
+  updated.login.uris = uris;
+  return updated;
+}
+
+function encodeBwPayload(obj) {
+  return Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
+}
+
+async function resolveOrCreateFolderIdAsync(bwBin, folderName, env) {
+  const foldersRaw = await runCliAsync(bwBin, ['list', 'folders'], { env, timeout: 30000 });
+  const folders = JSON.parse(foldersRaw);
+  const matches = folders.filter((f) => f?.name === folderName && f?.id);
+  if (matches.length === 1) return matches[0].id;
+  if (matches.length > 1) {
+    throw new Error(`Multiple Bitwarden folders named "${folderName}" found; keep the name unique.`);
+  }
+  const createdRaw = await runCliAsync(bwBin, ['create', 'folder'], {
+    env,
+    input: encodeBwPayload({ name: folderName }),
+    timeout: 30000,
+  });
+  const created = JSON.parse(createdRaw);
+  if (!created?.id) {
+    throw new Error(`Failed to create Bitwarden folder "${folderName}".`);
+  }
+  return created.id;
+}
+
+/**
+ * Create or overwrite a Login item in Bitwarden (stdin base64 pipe; password never appears in argv)
+ * and immediately refresh the local password-free credential index.
+ */
+export async function saveCredentialToBitwardenAsync({
+  url,
+  title = '',
+  name,
+  username = '',
+  password,
+  existingItemId = null,
+  folderName,
+  jsonOutPath,
+  lang = 'en',
+  notify = true,
+  interactiveUnlock = true,
+  timeoutSeconds,
+} = {}) {
+  if (!password) {
+    throw new Error('Cannot save to Bitwarden: password is empty.');
+  }
+  const parsedUrl = new URL(url);
+  const originUri = `${parsedUrl.protocol}//${parsedUrl.host}`;
+  const meta = jsonOutPath ? readCredentialIndexMeta(jsonOutPath) : { folder: null };
+  const targetFolder = folderName || meta.folder || DEFAULT_BITWARDEN_FOLDER;
+  const displayName =
+    name ||
+    String(title || '')
+      .replace(/\s*[-|–—:｜]\s*(ログイン|サインイン|log\s*in|sign\s*in|login|signin).*$/i, '')
+      .trim() ||
+    parsedUrl.hostname.replace(/^www\./, '');
+
+  const bwBin = findBwBinary();
+  const env = await ensureBitwardenEnvAsync({
+    bwBin,
+    itemLabel: displayName,
+    lang,
+    notify,
+    interactiveUnlock,
+    allowManualHandoff: false,
+    timeoutSeconds,
+  });
+
+  await runCliAsync(bwBin, ['sync'], { env, timeout: 45000 }).catch(() => {});
+
+  let action = 'created';
+  let savedItem;
+
+  if (existingItemId) {
+    const existingRaw = await runCliAsync(bwBin, ['get', 'item', existingItemId], { env, timeout: 30000 });
+    const existingItem = JSON.parse(existingRaw);
+    const updatedPayload = applyBitwardenUpdatePayload(existingItem, {
+      uri: originUri,
+      username,
+      password,
+    });
+    const editedRaw = await runCliAsync(bwBin, ['edit', 'item', existingItemId], {
+      env,
+      input: encodeBwPayload(updatedPayload),
+      timeout: 30000,
+    });
+    savedItem = JSON.parse(editedRaw);
+    action = 'updated';
+  } else {
+    const folderId = await resolveOrCreateFolderIdAsync(bwBin, targetFolder, env);
+    const createPayload = buildBitwardenCreatePayload({
+      folderId,
+      name: displayName,
+      uri: originUri,
+      username,
+      password,
+    });
+    const createdRaw = await runCliAsync(bwBin, ['create', 'item'], {
+      env,
+      input: encodeBwPayload(createPayload),
+      timeout: 30000,
+    });
+    savedItem = JSON.parse(createdRaw);
+    action = 'created';
+  }
+
+  let totalEntries = null;
+  if (jsonOutPath) {
+    const syncRes = await syncBitwardenAsync({
+      folderName: targetFolder,
+      jsonOutPath,
+      merge: true,
+      lang,
+      notify,
+      interactiveUnlock: false,
+      timeoutSeconds,
+    });
+    totalEntries = syncRes.totalEntries;
+  }
+
+  return {
+    action,
+    itemId: savedItem?.id || existingItemId || null,
+    name: savedItem?.name || displayName,
+    host: parsedUrl.hostname.toLowerCase(),
+    folderName: targetFolder,
+    totalEntries,
   };
 }
 

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { isAllowedLoginUrl } from './auto-login.mjs';
+import { CapturedCredentialStore } from './credential-capture.mjs';
 import { getMessages } from './i18n.mjs';
 
 const require = createRequire(import.meta.url);
@@ -160,21 +161,96 @@ export function isLikelyLoginPath(rawUrl) {
 }
 
 function buildOverlayInitScript() {
-  return ({ initialMsg, buttonLabel, buttonSaving }) => {
+  return ({ initialMsg, buttonLabel, buttonSaving, saveBwCreateBtn, saveBwOverwriteBtn, saveBwSavingBtn }) => {
     const HOST_ID = '__mcp_dualhead_banner__';
     let currentStatus = 'pending';
     let currentMessage = initialMsg;
+    let currentOffer = { visible: false };
     let activityReported = false;
+    let lastReportedKey = '';
 
-    const reportActivity = (e) => {
-      if (activityReported || !e || !e.isTrusted) return;
-      activityReported = true;
-      if (typeof window.__mcpReportUserActivity === 'function') {
-        void window.__mcpReportUserActivity().catch(() => {});
+    const otpRe =
+      /(^|[^a-z0-9])(otp|totp|2fa|mfa|one[-_\s]?time|auth[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|sms[-_\s]?code)(?=$|[^a-z0-9])/i;
+
+    const isVisibleInput = (el) => {
+      if (!el || el.disabled) return false;
+      const st = window.getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+    };
+
+    const metaOf = (el) =>
+      `${el.getAttribute('name') || ''} ${el.getAttribute('id') || ''} ${el.getAttribute('placeholder') || ''} ${el.getAttribute('aria-label') || ''}`;
+
+    const isOtpInput = (el) => {
+      const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+      if (ac.includes('one-time-code')) return true;
+      return otpRe.test(metaOf(el));
+    };
+
+    const reportCapturedInputs = () => {
+      if (typeof window.__mcpReportCapturedCredential !== 'function') return;
+      try {
+        const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(
+          (el) => isVisibleInput(el) && !isOtpInput(el),
+        );
+        const filledPw = pwInputs.find((el) => el.value && el.value.length > 0) || null;
+        const scope = filledPw?.form || pwInputs[0]?.form || document;
+        const userSelectors = [
+          'input[autocomplete="username"]',
+          'input[autocomplete="email"]',
+          'input[type="email"]',
+          'input[type="text"]',
+          'input:not([type])',
+        ];
+        const candidates = [];
+        for (const sel of userSelectors) {
+          for (const el of scope.querySelectorAll(sel)) {
+            if (!candidates.includes(el) && isVisibleInput(el) && !isOtpInput(el) && el.value && el.value.trim()) {
+              candidates.push(el);
+            }
+          }
+        }
+        const userHintRe = /(mail|email|user|login|account|id)/i;
+        const pickedUser =
+          candidates.find(
+            (el) => el.type === 'email' || /username|email/i.test(el.getAttribute('autocomplete') || ''),
+          ) ||
+          candidates.find((el) => userHintRe.test(metaOf(el))) ||
+          (filledPw ? candidates[0] : null);
+
+        const username = pickedUser ? pickedUser.value.trim() : '';
+        const password = filledPw ? filledPw.value : '';
+        if (!username && !password) return;
+        const key = `${window.location.href}\0${username}\0${password.length}`;
+        if (key === lastReportedKey) return;
+        lastReportedKey = key;
+        void window
+          .__mcpReportCapturedCredential({
+            url: window.location.href,
+            title: document.title || '',
+            username,
+            password,
+          })
+          .catch(() => {});
+      } catch {
+        // ignore DOM read errors
       }
     };
 
-    for (const evt of ['pointerdown', 'keydown', 'input', 'change']) {
+    const reportActivity = (e) => {
+      if (e && e.isTrusted && !activityReported) {
+        activityReported = true;
+        if (typeof window.__mcpReportUserActivity === 'function') {
+          void window.__mcpReportUserActivity().catch(() => {});
+        }
+      }
+      if (e && (e.type === 'input' || e.type === 'change' || e.type === 'submit')) {
+        reportCapturedInputs();
+      }
+    };
+
+    for (const evt of ['pointerdown', 'keydown', 'input', 'change', 'submit']) {
       window.addEventListener(evt, reportActivity, { capture: true, passive: true });
     }
 
@@ -190,56 +266,94 @@ function buildOverlayInitScript() {
         shadow.innerHTML = `
           <style>
             .bar {
-              display:flex;align-items:center;gap:10px;
+              display:flex;align-items:center;flex-wrap:wrap;gap:8px;
               padding:8px 12px;border-radius:10px;
               background:#18181b;color:#fafafa;
               border:1px solid rgba(255,255,255,0.18);
               box-shadow:0 8px 24px rgba(0,0,0,0.35);
               font-size:12px;line-height:1.4;
-              max-width:460px;
+              max-width:540px;
             }
             .bar.done {
               background:#064e3b;border-color:#10b981;
             }
-            .msg { flex:1; }
+            .msg { flex:1 1 200px; }
+            .actions { display:flex;align-items:center;gap:6px;flex-wrap:wrap; }
             button {
               border:none;border-radius:6px;padding:5px 10px;
               background:#3b82f6;color:#fff;font-size:12px;font-weight:600;
               cursor:pointer;white-space:nowrap;
             }
-            .bar.done button { background:#10b981;color:#052e16; }
+            .bar.done button.done-btn { background:#10b981;color:#052e16; }
+            button.save-bw { background:#0284c7;color:#fff;display:none; }
+            button.save-bw.show { display:inline-block; }
+            button.save-bw.warn {
+              background:#d97706;color:#fff;border:1px solid #fbbf24;
+            }
             button:hover { filter:brightness(1.1); }
+            button:disabled { opacity:0.6;cursor:default; }
           </style>
           <div class="bar">
             <span class="msg"></span>
-            <button type="button"></button>
+            <div class="actions">
+              <button id="save-bw-btn" class="save-bw" type="button"></button>
+              <button id="done-btn" class="done-btn" type="button"></button>
+            </div>
           </div>
         `;
-        const btn = shadow.querySelector('button');
-        btn.textContent = buttonLabel;
-        btn.addEventListener('click', async () => {
-          btn.disabled = true;
-          btn.textContent = buttonSaving;
+        const doneBtn = shadow.getElementById('done-btn');
+        const saveBwBtn = shadow.getElementById('save-bw-btn');
+        doneBtn.textContent = buttonLabel;
+        const finishWith = async (saveToBitwarden) => {
+          doneBtn.disabled = true;
+          saveBwBtn.disabled = true;
+          if (saveToBitwarden) {
+            saveBwBtn.textContent = saveBwSavingBtn;
+          } else {
+            doneBtn.textContent = buttonSaving;
+          }
           try {
             if (typeof window.__mcpFinishHandoff === 'function') {
-              await window.__mcpFinishHandoff();
+              await window.__mcpFinishHandoff({ saveToBitwarden });
             }
           } catch {
-            btn.disabled = false;
-            btn.textContent = buttonLabel;
+            doneBtn.disabled = false;
+            saveBwBtn.disabled = false;
+            doneBtn.textContent = buttonLabel;
+            render();
           }
-        });
+        };
+        doneBtn.addEventListener('click', () => void finishWith(false));
+        saveBwBtn.addEventListener('click', () => void finishWith(true));
         document.documentElement.appendChild(host);
       }
       const bar = host.shadowRoot.querySelector('.bar');
       const msgEl = host.shadowRoot.querySelector('.msg');
+      const saveBwBtn = host.shadowRoot.getElementById('save-bw-btn');
       bar.className = currentStatus === 'done' ? 'bar done' : 'bar';
       msgEl.textContent = currentMessage;
+      if (saveBwBtn && !saveBwBtn.disabled) {
+        if (currentOffer && currentOffer.visible) {
+          const isWarn = currentOffer.mode === 'overwrite';
+          saveBwBtn.className = isWarn ? 'save-bw show warn' : 'save-bw show';
+          saveBwBtn.textContent = isWarn ? saveBwOverwriteBtn : saveBwCreateBtn;
+          saveBwBtn.title = currentOffer.hint || '';
+        } else {
+          saveBwBtn.className = 'save-bw';
+          saveBwBtn.textContent = '';
+          saveBwBtn.title = '';
+        }
+      }
     }
 
     window.__mcpSetDualheadBanner = (status, message) => {
       currentStatus = status;
       currentMessage = message;
+      render();
+    };
+
+    window.__mcpSetSaveOffer = (offer) => {
+      currentOffer = offer || { visible: false };
       render();
     };
 
@@ -267,6 +381,7 @@ export async function openHandoffWindow({
   waitForActivity = true,
   waitTimeoutSeconds = DEFAULT_WAIT_TIMEOUT_SECONDS,
   viewport = DEFAULT_HANDOFF_VIEWPORT,
+  credentialSave = null,
   onUserActivity,
   registerCancel,
 }) {
@@ -309,6 +424,9 @@ export async function openHandoffWindow({
     initialMsg: bannerMessage,
     buttonLabel: msg.buttonLabel,
     buttonSaving: msg.buttonSaving,
+    saveBwCreateBtn: msg.saveBwCreateBtn,
+    saveBwOverwriteBtn: msg.saveBwOverwriteBtn,
+    saveBwSavingBtn: msg.saveBwSavingBtn,
   });
 
   let latestState = existingState || { cookies: [], origins: [] };
@@ -319,6 +437,26 @@ export async function openHandoffWindow({
   let baselineCookieCount = (existingState?.cookies || []).length;
   let userInteracted = false;
   const activityListeners = new Set();
+  const capturedStore = new CapturedCredentialStore();
+  const canSaveToBitwarden = Boolean(credentialSave?.enabled && typeof credentialSave?.saveFn === 'function');
+
+  const buildOfferForUi = () => {
+    if (!canSaveToBitwarden) return { visible: false };
+    const entries = typeof credentialSave?.loadEntriesFn === 'function' ? credentialSave.loadEntriesFn() : [];
+    const summary = capturedStore.getOfferSummary(entries);
+    if (!summary.visible) return { visible: false };
+    const hint =
+      summary.mode === 'overwrite'
+        ? msg.saveBwOverwriteHint(summary.existingName || summary.host)
+        : msg.saveBwCreateHint(summary.host);
+    return { ...summary, hint };
+  };
+
+  const pushOfferToPage = async (targetPage) => {
+    if (!canSaveToBitwarden || !targetPage || finishing) return;
+    const offer = buildOfferForUi();
+    await targetPage.evaluate((o) => window.__mcpSetSaveOffer?.(o), offer).catch(() => {});
+  };
 
   const notifyWaiters = (outcome) => {
     for (const fn of [...activityListeners]) {
@@ -350,17 +488,36 @@ export async function openHandoffWindow({
     }
   };
 
-  const finishSession = async ({ save = true, statusOverride } = {}) => {
+  const finishSession = async ({ save = true, saveToBitwarden = false, statusOverride } = {}) => {
     if (finishing) return;
     finishing = true;
     clearInterval(pollTimer);
     clearTimeout(timeoutTimer);
+    let bitwardenSave = null;
     if (save) {
       await captureState();
       await persistAndSync();
+      if (saveToBitwarden && canSaveToBitwarden && capturedStore.hasCredential()) {
+        const raw = capturedStore.peekRaw();
+        const offer = buildOfferForUi();
+        try {
+          const saved = await credentialSave.saveFn({
+            url: raw.url,
+            title: raw.title,
+            username: raw.username,
+            password: raw.password,
+            existingItemId: offer.mode === 'overwrite' ? offer.existingItemId : null,
+          });
+          bitwardenSave = { ok: true, ...saved };
+        } catch (err) {
+          bitwardenSave = { ok: false, error: err.message };
+          console.error(`[playwright-mcp-dualhead] Failed to save credential to Bitwarden: ${err.message}`);
+        }
+      }
     }
+    capturedStore.clear();
     activeSession = null;
-    notifyWaiters({ status: statusOverride || (save ? 'completed' : 'timeout'), url });
+    notifyWaiters({ status: statusOverride || (save ? 'completed' : 'timeout'), url, bitwardenSave });
     await browser.close().catch(() => {});
   };
 
@@ -368,13 +525,20 @@ export async function openHandoffWindow({
     registerCancel(() => finishSession({ save: false, statusOverride: 'cancelled_by_remote' }));
   }
 
-  await context.exposeBinding('__mcpFinishHandoff', async () => {
+  await context.exposeBinding('__mcpFinishHandoff', async (_source, opts = {}) => {
     const first = !userInteracted;
     userInteracted = true;
     if (first && typeof onUserActivity === 'function') {
       await Promise.resolve(onUserActivity()).catch(() => {});
     }
-    await finishSession({ save: true });
+    await finishSession({ save: true, saveToBitwarden: Boolean(opts?.saveToBitwarden) });
+  });
+
+  await context.exposeBinding('__mcpReportCapturedCredential', async (source, payload) => {
+    if (!canSaveToBitwarden || finishing) return;
+    if (capturedStore.record(payload)) {
+      await pushOfferToPage(source?.page || page);
+    }
   });
 
   await context.exposeBinding('__mcpReportUserActivity', async () => {
@@ -449,10 +613,12 @@ export async function openHandoffWindow({
 
   page.on('load', () => {
     void checkCompletion();
+    void pushOfferToPage(page);
   });
   page.on('framenavigated', (frame) => {
     if (frame === page.mainFrame()) {
       void captureState();
+      void pushOfferToPage(page);
     }
   });
 
@@ -461,6 +627,7 @@ export async function openHandoffWindow({
       finishing = true;
       clearInterval(pollTimer);
       clearTimeout(timeoutTimer);
+      capturedStore.clear();
       activeSession = null;
       void persistAndSync().finally(() => {
         notifyWaiters({ status: 'completed', url });

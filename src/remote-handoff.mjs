@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { CapturedCredentialStore, readLoginInputsFromPage } from './credential-capture.mjs';
 import { isLikelyLoginPath } from './handoff.mjs';
 import { getMessages } from './i18n.mjs';
 import { openPublicTunnel, sendWebhookNotification } from './remote-tunnel.mjs';
@@ -149,8 +150,18 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
     cursor: pointer; white-space: nowrap; background: #2563eb; color: #fff;
   }
   .btn.done-btn { background: #10b981; color: #052e16; }
+  .btn.save-bw { background: #0284c7; color: #fff; }
+  .btn.warn { background: #d97706; color: #fff; border: 1px solid #fbbf24; }
   .btn.sec { background: #1f2937; color: #e2e8f0; border: 1px solid #374151; }
   .btn:disabled { opacity: 0.55; cursor: default; }
+  .save-bar {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 10px; background: #0c2340; border-bottom: 1px solid #0284c7;
+    font-size: 12px; color: #e0f2fe;
+  }
+  .save-bar.show { display: flex; }
+  .save-bar.warn { background: #451a03; border-bottom-color: #f59e0b; color: #fef3c7; }
+  .save-bar-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .url-strip {
     display: flex; align-items: center; gap: 8px;
     padding: 4px 10px; background: #0f172a; border-bottom: 1px solid #1e293b;
@@ -211,6 +222,10 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       <span id="url-bar" class="url-text">Loading...</span>
       <span id="focus-badge" class="focus-badge"></span>
     </div>
+    <div id="save-bar" class="save-bar">
+      <span id="save-bar-text" class="save-bar-text"></span>
+      <button id="save-bw-btn" class="btn save-bw" type="button">${escapeHtml(msg.saveBwCreateBtn)}</button>
+    </div>
     <div id="stage" class="stage">
       <canvas id="screen" width="${viewport.width}" height="${viewport.height}"></canvas>
       <div id="tap-dot" class="tap-dot"></div>
@@ -248,6 +263,9 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       const focusBadge = document.getElementById('focus-badge');
       const tapDot = document.getElementById('tap-dot');
       const doneBtn = document.getElementById('done-btn');
+      const saveBar = document.getElementById('save-bar');
+      const saveBarText = document.getElementById('save-bar-text');
+      const saveBwBtn = document.getElementById('save-bw-btn');
       const textForm = document.getElementById('text-form');
       const textInput = document.getElementById('text-input');
       const maskBtn = document.getElementById('mask-btn');
@@ -259,6 +277,9 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       const defaultPlaceholder = ${JSON.stringify(msg.remoteInputPlaceholder)};
       const focusPrefix = ${JSON.stringify(msg.remoteFocusPrefix)};
       const fallbackFieldLabel = ${JSON.stringify(msg.remoteInputFieldFallback)};
+      const saveBwCreateBtnLabel = ${JSON.stringify(msg.saveBwCreateBtn)};
+      const saveBwOverwriteBtnLabel = ${JSON.stringify(msg.saveBwOverwriteBtn)};
+      const saveBwSavingBtnLabel = ${JSON.stringify(msg.saveBwSavingBtn)};
 
       let touchStartX = null;
       let touchStartY = null;
@@ -377,6 +398,19 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
           }
         } else if (msg.type === 'focus') {
           updateFocusUi(msg);
+        } else if (msg.type === 'saveOffer') {
+          if (msg.visible) {
+            const isWarn = msg.mode === 'overwrite';
+            saveBar.className = isWarn ? 'save-bar show warn' : 'save-bar show';
+            saveBarText.textContent = msg.hint || '';
+            if (!saveBwBtn.disabled) {
+              saveBwBtn.className = isWarn ? 'btn warn' : 'btn save-bw';
+              saveBwBtn.textContent = isWarn ? saveBwOverwriteBtnLabel : saveBwCreateBtnLabel;
+            }
+          } else {
+            saveBar.className = 'save-bar';
+            saveBarText.textContent = '';
+          }
         } else if (msg.type === 'closed') {
           overlayTitle.textContent = msg.title || overlayTitle.textContent;
           overlaySub.textContent = msg.message || overlaySub.textContent;
@@ -474,8 +508,15 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       });
       doneBtn.addEventListener('click', () => {
         doneBtn.disabled = true;
+        saveBwBtn.disabled = true;
         doneBtn.textContent = ${JSON.stringify(msg.buttonSaving)};
-        send({ type: 'finish' });
+        send({ type: 'finish', saveToBitwarden: false });
+      });
+      saveBwBtn.addEventListener('click', () => {
+        doneBtn.disabled = true;
+        saveBwBtn.disabled = true;
+        saveBwBtn.textContent = saveBwSavingBtnLabel;
+        send({ type: 'finish', saveToBitwarden: true });
       });
     })();
   </script>
@@ -514,6 +555,7 @@ export async function startRemoteHandoff({
   notifyWebhook,
   storagePath,
   persistStateFn,
+  credentialSave = null,
   onClientConnect,
 }) {
   if (!page) {
@@ -556,8 +598,30 @@ export async function startRemoteHandoff({
   let activeViewport = { width: viewport.width, height: viewport.height };
   let lastFrameViewport = null;
   const waiters = new Set();
+  const capturedStore = new CapturedCredentialStore();
+  const canSaveToBitwarden = Boolean(credentialSave?.enabled && typeof credentialSave?.saveFn === 'function');
 
   const waitBrief = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+
+  const buildOfferForUi = () => {
+    if (!canSaveToBitwarden) return { visible: false };
+    const entries = typeof credentialSave?.loadEntriesFn === 'function' ? credentialSave.loadEntriesFn() : [];
+    const summary = capturedStore.getOfferSummary(entries);
+    if (!summary.visible) return { visible: false };
+    const hint =
+      summary.mode === 'overwrite'
+        ? msg.saveBwOverwriteHint(summary.existingName || summary.host)
+        : msg.saveBwCreateHint(summary.host);
+    return { ...summary, hint };
+  };
+
+  const captureCredentialsIfEnabled = async () => {
+    if (!canSaveToBitwarden || finished) return;
+    const inputs = await readLoginInputsFromPage(page);
+    if (inputs && capturedStore.record(inputs)) {
+      sendToClient({ type: 'saveOffer', ...buildOfferForUi() });
+    }
+  };
 
   const inspectFocusedElement = async () =>
     page
@@ -729,7 +793,7 @@ export async function startRemoteHandoff({
     res.end(`<!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>${escapeHtml(msg.remoteExpiredTitle)}</title></head><body style="font-family:-apple-system,sans-serif;background:#0b1020;color:#e5e7eb;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:24px;text-align:center;"><div><h2 style="margin:0 0 8px;">${escapeHtml(msg.remoteExpiredTitle)}</h2><p style="margin:0;color:#94a3b8;font-size:14px;">${escapeHtml(msg.remoteExpiredBody)}</p></div></body></html>`);
   });
 
-  const cleanup = async ({ status, message }) => {
+  const cleanup = async ({ status, message, saveToBitwarden = false }) => {
     if (finished) return;
     finished = true;
     clearTimeout(ttlTimer);
@@ -739,15 +803,47 @@ export async function startRemoteHandoff({
       activeRemoteSession = null;
     }
 
+    let bitwardenSave = null;
     if (status === 'completed') {
-      recentCompletedRemote = { completedAt: Date.now(), url: page.url(), reason: cleanReason };
       if (persistStateFn && storagePath) {
         await persistStateFn(page.context(), storagePath).catch(() => {});
+      }
+      if (saveToBitwarden && canSaveToBitwarden && capturedStore.hasCredential()) {
+        const raw = capturedStore.peekRaw();
+        const offer = buildOfferForUi();
+        try {
+          const saved = await credentialSave.saveFn({
+            url: raw.url,
+            title: raw.title,
+            username: raw.username,
+            password: raw.password,
+            existingItemId: offer.mode === 'overwrite' ? offer.existingItemId : null,
+          });
+          bitwardenSave = { ok: true, ...saved };
+        } catch (err) {
+          bitwardenSave = { ok: false, error: err.message };
+          console.error(`[playwright-mcp-dualhead] Failed to save credential to Bitwarden: ${err.message}`);
+        }
+      }
+      recentCompletedRemote = {
+        completedAt: Date.now(),
+        url: page.url(),
+        reason: cleanReason,
+        bitwardenSave,
+      };
+      let closedMessage = msg.remoteCompletedBody;
+      if (bitwardenSave?.ok) {
+        closedMessage =
+          bitwardenSave.action === 'updated'
+            ? msg.saveBwSavedUpdated(bitwardenSave.host)
+            : msg.saveBwSavedCreated(bitwardenSave.host);
+      } else if (bitwardenSave && !bitwardenSave.ok) {
+        closedMessage = msg.saveBwSaveFailed(bitwardenSave.error);
       }
       sendToClient({
         type: 'closed',
         title: msg.remoteCompletedTitle,
-        message: msg.remoteCompletedBody,
+        message: closedMessage,
       });
     } else if (status === 'timeout') {
       sendToClient({
@@ -756,6 +852,7 @@ export async function startRemoteHandoff({
         message: msg.remoteExpiredBody,
       });
     }
+    capturedStore.clear();
 
     if (cdp) {
       await cdp.send('Page.stopScreencast').catch(() => {});
@@ -791,7 +888,7 @@ export async function startRemoteHandoff({
     if (tunnel) {
       await tunnel.close().catch(() => {});
     }
-    notifyWaiters({ status, url: page.url(), shareUrl, reason: cleanReason, message });
+    notifyWaiters({ status, url: page.url(), shareUrl, reason: cleanReason, message, bitwardenSave });
   };
 
   server.on('upgrade', (req, socket) => {
@@ -836,6 +933,9 @@ export async function startRemoteHandoff({
     }
 
     sendToClient({ type: 'meta', url: page.url(), done: completionSent, message: completionSent ? msg.bannerDone : undefined });
+    if (capturedStore.hasCredential()) {
+      sendToClient({ type: 'saveOffer', ...buildOfferForUi() });
+    }
     if (lastFrameData) {
       sendToClient({ type: 'frame', data: lastFrameData });
     } else if (cdp) {
@@ -866,6 +966,7 @@ export async function startRemoteHandoff({
         ? activeViewport
         : lastFrameViewport || page.viewportSize() || activeViewport;
       if (ev.type === 'click') {
+        await captureCredentialsIfEnabled();
         const pt = scaleNormalizedPoint(ev.x, ev.y, vp.width, vp.height);
         await cdp.send('Input.dispatchMouseEvent', {
           type: 'mouseMoved',
@@ -902,14 +1003,19 @@ export async function startRemoteHandoff({
       } else if (ev.type === 'insertText' && typeof ev.text === 'string' && ev.text) {
         await cdp.send('Input.insertText', { text: ev.text }).catch(() => {});
         await waitBrief(40);
+        await captureCredentialsIfEnabled();
         await pushFreshFrame();
       } else if (ev.type === 'key' && KEY_CODES[ev.key]) {
+        if (ev.key === 'Enter') {
+          await captureCredentialsIfEnabled();
+        }
         const def = KEY_CODES[ev.key];
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...def }).catch(() => {});
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...def }).catch(() => {});
         await waitBrief(40);
         const focus = await inspectFocusedElement();
         sendToClient({ type: 'focus', ...focus });
+        await captureCredentialsIfEnabled();
         await pushFreshFrame();
       } else if (ev.type === 'viewport') {
         if (ev.mode === 'desktop') {
@@ -986,7 +1092,7 @@ export async function startRemoteHandoff({
         sendToClient({ type: 'meta', url: page.url() });
         await pushFreshFrame();
       } else if (ev.type === 'finish') {
-        await cleanup({ status: 'completed' });
+        await cleanup({ status: 'completed', saveToBitwarden: Boolean(ev.saveToBitwarden) });
       }
     };
 

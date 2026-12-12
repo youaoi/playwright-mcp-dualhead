@@ -39,6 +39,14 @@ const MESSAGES = {
     remoteFocusPrefix: 'Focused:',
     remoteInputFieldFallback: 'Input field',
     remoteTapFieldHint: 'Tap a field above, then type here...',
+    saveBwCreateBtn: 'Save to Bitwarden & Done',
+    saveBwOverwriteBtn: 'Overwrite Bitwarden & Done',
+    saveBwSavingBtn: 'Saving to Bitwarden...',
+    saveBwCreateHint: (host) => `Save login for ${host} to Bitwarden?`,
+    saveBwOverwriteHint: (name) => `Existing Bitwarden item "${name}" will be overwritten`,
+    saveBwSavedCreated: (host) => `Session & Bitwarden login saved for ${host}.`,
+    saveBwSavedUpdated: (host) => `Session saved & Bitwarden login overwritten for ${host}.`,
+    saveBwSaveFailed: (msg) => `Session saved, but Bitwarden save failed: ${msg}`,
   },
   ja: {
     bannerPending: (reason) =>
@@ -80,6 +88,14 @@ const MESSAGES = {
     remoteFocusPrefix: '入力中:',
     remoteInputFieldFallback: '入力欄',
     remoteTapFieldHint: '上の入力欄をタップしてからここで入力...',
+    saveBwCreateBtn: 'Bitwardenに保存して完了',
+    saveBwOverwriteBtn: 'Bitwardenを上書きして完了',
+    saveBwSavingBtn: 'Bitwarden保存中...',
+    saveBwCreateHint: (host) => `${host} のログイン情報を Bitwarden に保存しますか？`,
+    saveBwOverwriteHint: (name) => `既存の Bitwarden 項目「${name}」を上書きします`,
+    saveBwSavedCreated: (host) => `セッションと ${host} のログイン情報を Bitwarden に保存しました。`,
+    saveBwSavedUpdated: (host) => `セッションを保存し、${host} の Bitwarden 項目を上書き更新しました。`,
+    saveBwSaveFailed: (msg) => `セッションは保存しましたが、Bitwarden への保存に失敗しました: ${msg}`,
   },
 };
 

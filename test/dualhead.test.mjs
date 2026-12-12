@@ -35,6 +35,14 @@ import {
 import { buildServerInstructions, resolveHandoffMode, startHttpMcpServer } from '../src/server.mjs';
 import { buildOnePasswordIndexEntries } from '../src/providers/1password.mjs';
 import {
+  CapturedCredentialStore,
+  classifyBitwardenSaveTarget,
+  deriveItemName,
+  isLikelyOtpInputMeta,
+} from '../src/credential-capture.mjs';
+import {
+  applyBitwardenUpdatePayload,
+  buildBitwardenCreatePayload,
   buildBitwardenIndexEntries,
   ensureBitwardenSessionOnStartup,
   entryNeedsBitwardenUnlock,
@@ -974,5 +982,186 @@ test('resolveSyncTargets and syncCredentialsIndex refresh metadata and report ad
     assert.deepEqual(res.removedHosts, []);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CapturedCredentialStore, OTP filtering, overwrite classification, and Bitwarden create/update payloads', () => {
+  assert.equal(isLikelyOtpInputMeta({ autocomplete: 'one-time-code' }), true);
+  assert.equal(isLikelyOtpInputMeta({ name: 'totp_code' }), true);
+  assert.equal(isLikelyOtpInputMeta({ name: 'password', autocomplete: 'current-password' }), false);
+
+  assert.equal(deriveItemName({ title: 'CrowdWorks - ログイン', url: 'https://crowdworks.jp/login' }), 'CrowdWorks');
+  assert.equal(deriveItemName({ title: '', url: 'https://www.example.com/signin' }), 'example.com');
+
+  const existingEntries = [
+    {
+      provider: 'bitwarden',
+      itemId: 'bw-existing-1',
+      name: 'Example Existing',
+      hosts: ['example.com'],
+      username: 'alice@example.com',
+      hasPassword: true,
+    },
+  ];
+
+  // Two-step login: username first, password on next screen
+  const store = new CapturedCredentialStore();
+  assert.equal(store.record({ url: 'https://example.com/login', username: 'alice@example.com' }), false);
+  assert.equal(store.hasCredential(), false);
+  assert.equal(
+    store.record({ url: 'https://example.com/login/password', title: 'Example - Sign in', password: 'new-secret-pw' }),
+    true,
+  );
+  assert.equal(store.hasCredential(), true);
+
+  // Same host + same user -> overwrite mode with existing itemId
+  const offerOverwrite = store.getOfferSummary(existingEntries);
+  assert.equal(offerOverwrite.visible, true);
+  assert.equal(offerOverwrite.mode, 'overwrite');
+  assert.equal(offerOverwrite.existingItemId, 'bw-existing-1');
+  assert.equal(offerOverwrite.existingName, 'Example Existing');
+  assert.equal('password' in offerOverwrite, false);
+
+  // Same host + different user -> create mode
+  const diffUser = classifyBitwardenSaveTarget(existingEntries, {
+    url: 'https://example.com/login',
+    username: 'bob@example.com',
+  });
+  assert.equal(diffUser.mode, 'create');
+  assert.equal(diffUser.existingEntry, null);
+
+  // Payload builders preserve existing fields/notes/totp on overwrite
+  const created = buildBitwardenCreatePayload({
+    folderId: 'fld-1',
+    name: 'New Site',
+    uri: 'https://new.example.com',
+    username: 'u@example.com',
+    password: 'pw1',
+  });
+  assert.equal(created.folderId, 'fld-1');
+  assert.equal(created.login.uris[0].uri, 'https://new.example.com');
+
+  const updated = applyBitwardenUpdatePayload(
+    {
+      id: 'bw-existing-1',
+      type: 1,
+      folderId: 'fld-1',
+      name: 'Example Existing',
+      notes: 'keep my notes',
+      fields: [{ name: 'MCP_KEY', value: 'WORK', type: 0 }],
+      login: {
+        uris: [{ match: null, uri: 'https://example.com' }],
+        username: 'alice@example.com',
+        password: 'old-pw',
+        totp: 'JBSWY3DPEHPK3PXP',
+      },
+    },
+    { uri: 'https://accounts.example.com', username: 'alice@example.com', password: 'new-secret-pw' },
+  );
+  assert.equal(updated.notes, 'keep my notes');
+  assert.equal(updated.login.totp, 'JBSWY3DPEHPK3PXP');
+  assert.equal(updated.login.password, 'new-secret-pw');
+  assert.equal(updated.login.uris.length, 2);
+
+  store.clear();
+  assert.equal(store.hasCredential(), false);
+  assert.equal(store.peekRaw(), null);
+});
+
+test('startRemoteHandoff emits overwrite saveOffer and saves to Bitwarden on finish(saveToBitwarden:true)', async () => {
+  const fakeCdp = {
+    on() {},
+    async send(method) {
+      if (method === 'Page.captureScreenshot') {
+        return { data: Buffer.from('fake-jpeg').toString('base64') };
+      }
+      return {};
+    },
+    async detach() {},
+  };
+
+  const fakePage = {
+    url: () => 'https://example.com/login',
+    viewportSize: () => ({ width: 390, height: 600 }),
+    context: () => ({ newCDPSession: async () => fakeCdp }),
+    on() {},
+    off() {},
+    async evaluate() {
+      return {
+        url: 'https://example.com/login',
+        title: 'Example - Login',
+        username: 'alice@example.com',
+        password: 'updated-pw-999',
+      };
+    },
+  };
+
+  let savedPayload = null;
+  const handle = await startRemoteHandoff({
+    page: fakePage,
+    reason: 'Manual login',
+    lang: 'ja',
+    remoteBind: '127.0.0.1',
+    remotePort: 0,
+    ttlSeconds: 120,
+    credentialSave: {
+      enabled: true,
+      loadEntriesFn: () => [
+        {
+          provider: 'bitwarden',
+          itemId: 'bw-item-42',
+          name: 'Example Existing',
+          hosts: ['example.com'],
+          username: 'alice@example.com',
+          hasPassword: true,
+        },
+      ],
+      saveFn: async (payload) => {
+        savedPayload = payload;
+        return {
+          action: 'updated',
+          itemId: payload.existingItemId,
+          name: 'Example Existing',
+          host: 'example.com',
+          folderName: 'For Playwright MCP',
+          totalEntries: 2,
+        };
+      },
+    },
+  });
+
+  try {
+    const parsed = new URL(handle.shareUrl);
+    const ws = await connectWsClient(Number(parsed.port), `/ws/${handle.token}`);
+    ws.sendJson({ type: 'insertText', text: 'updated-pw-999' });
+
+    const offerFrame = await ws.waitForFrame((f) => {
+      if (f.opcode !== 0x1) return false;
+      const j = JSON.parse(f.payload.toString('utf8'));
+      return j.type === 'saveOffer' && j.visible === true;
+    }, 3000);
+    const offer = JSON.parse(offerFrame.payload.toString('utf8'));
+    assert.equal(offer.mode, 'overwrite');
+    assert.equal(offer.existingItemId, 'bw-item-42');
+    assert.equal('password' in offer, false);
+
+    ws.sendJson({ type: 'finish', saveToBitwarden: true });
+    const closedFrame = await ws.waitForFrame((f) => {
+      if (f.opcode !== 0x1) return false;
+      const j = JSON.parse(f.payload.toString('utf8'));
+      return j.type === 'closed';
+    }, 3000);
+    const closed = JSON.parse(closedFrame.payload.toString('utf8'));
+    assert.match(closed.message, /上書き更新しました/);
+    assert.ok(savedPayload);
+    assert.equal(savedPayload.existingItemId, 'bw-item-42');
+    assert.equal(savedPayload.username, 'alice@example.com');
+    assert.equal(savedPayload.password, 'updated-pw-999');
+
+    const postState = getRemoteHandoffState();
+    assert.equal(postState.recentCompleted.bitwardenSave.action, 'updated');
+    ws.socket.destroy();
+  } finally {
+    await handle.cancel().catch(() => {});
   }
 });
