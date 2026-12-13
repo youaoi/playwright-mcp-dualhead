@@ -4,6 +4,7 @@ import http from 'node:http';
 import { CapturedCredentialStore, readLoginInputsFromPage } from './credential-capture.mjs';
 import { isLikelyLoginPath, isLoginComplete } from './handoff.mjs';
 import { watchPassword } from './redact.mjs';
+import { clearSecretInputs, isSameAsPrefilled, markSecretInputs } from './auto-login.mjs';
 import { getMessages } from './i18n.mjs';
 import { openPublicTunnel, sendWebhookNotification } from './remote-tunnel.mjs';
 
@@ -557,6 +558,11 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
 </html>`;
 }
 
+/** Unlike getRemoteHandoffState, leaves a finished result for the next handoff call. */
+export function isRemoteHandoffActive() {
+  return Boolean(activeRemoteSession);
+}
+
 export function getRemoteHandoffState() {
   if (activeRemoteSession) {
     return {
@@ -590,6 +596,7 @@ export async function startRemoteHandoff({
   persistStateFn,
   credentialSave = null,
   onClientConnect,
+  prefilled = null,
 }) {
   if (!page) {
     throw new Error('No active Playwright page is available for remote handoff.');
@@ -635,6 +642,10 @@ export async function startRemoteHandoff({
   const releasePassword = watchPassword(() => capturedStore.peekRaw()?.password);
   const canSaveToBitwarden = Boolean(credentialSave?.enabled && typeof credentialSave?.saveFn === 'function');
   let confirmedSave = null;
+  let markClosed;
+  const closed = new Promise((resolve) => {
+    markClosed = resolve;
+  });
 
   const waitBrief = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 
@@ -642,7 +653,7 @@ export async function startRemoteHandoff({
     if (!canSaveToBitwarden) return { visible: false };
     const entries = typeof credentialSave?.loadEntriesFn === 'function' ? credentialSave.loadEntriesFn() : [];
     const summary = capturedStore.getOfferSummary(entries);
-    if (!summary.visible) return { visible: false };
+    if (!summary.visible || isSameAsPrefilled(capturedStore.peekRaw(), prefilled)) return { visible: false };
     const hint =
       summary.mode === 'overwrite'
         ? msg.saveBwOverwriteHint(summary.existingName || summary.host)
@@ -843,6 +854,8 @@ export async function startRemoteHandoff({
     clearInterval(offerTimer);
     page.off('load', onPageLoad);
     page.off('framenavigated', onFrameNav);
+    // Before the AI gets the page back.
+    await clearSecretInputs(page);
     if (activeRemoteSession?.token === token) {
       activeRemoteSession = null;
     }
@@ -925,6 +938,7 @@ export async function startRemoteHandoff({
     if (tunnel) {
       await tunnel.close().catch(() => {});
     }
+    markClosed(bitwardenSave);
     notifyWaiters({ status, url: page.url(), shareUrl, reason: cleanReason, message, bitwardenSave });
   };
 
@@ -979,6 +993,7 @@ export async function startRemoteHandoff({
 
     let eventQueue = Promise.resolve();
     const handleWsFrame = async ({ opcode, payload }) => {
+      if (finished) return;
       if (opcode === 0x8) {
         if (activeSocket === socket) activeSocket = null;
         socket.end();
@@ -996,6 +1011,9 @@ export async function startRemoteHandoff({
       } catch {
         return;
       }
+
+      // Before the event can reveal a password field as plain text.
+      if (ev.type === 'click' || ev.type === 'key') await markSecretInputs(page);
 
       const vp = emulationApplied
         ? activeViewport
@@ -1213,6 +1231,7 @@ export async function startRemoteHandoff({
     throw err;
   }
 
+  await markSecretInputs(page);
   page.on('load', onPageLoad);
   page.on('framenavigated', onFrameNav);
   const offerTimer = setInterval(() => {
@@ -1237,7 +1256,10 @@ export async function startRemoteHandoff({
   }
 
   const waitForProgress = (seconds) => {
-    if (finished) return Promise.resolve({ status: 'completed', url: page.url(), shareUrl, reason: cleanReason });
+    // Not before the page is cleared and anything confirmed is saved.
+    if (finished) {
+      return closed.then((bitwardenSave) => ({ status: 'completed', url: page.url(), shareUrl, reason: cleanReason, bitwardenSave }));
+    }
     if (clientConnected) {
       return Promise.resolve({ status: 'remote_active', url: page.url(), shareUrl, reason: cleanReason });
     }

@@ -190,6 +190,7 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 | --- | --- |
 | `--storage-state <path>` | Load/save browser cookies & `localStorage` (`chmod 600`) |
 | `--credentials-file <path>` | Enable `browser_auto_login` and `sync_credentials` using password-free credential index JSON |
+| `--handoff-prefill <off\|local\|all>` | When `browser_auto_login` falls back to manual login (CAPTCHA etc.), fill the saved values without submitting. `off` (default), `local` (desktop window only), `all` (also the remote page: **anyone holding the URL can then submit them**). Also `PLAYWRIGHT_HANDOFF_PREFILL`. While a remote handoff is open, other browser tools are refused in every mode. This is not a security boundary: a script the AI planted in the page beforehand keeps running |
 | `--allow-unsafe-code` | Expose `browser_run_code_unsafe` (runs arbitrary code on this machine). Off by default; also `PLAYWRIGHT_ALLOW_UNSAFE_CODE=1` |
 | `--bitwarden-file <path>` | Legacy alias for `--credentials-file` |
 | `--bitwarden-folder <name>` | Default Bitwarden folder for `sync_credentials` and manual-login Bitwarden save |

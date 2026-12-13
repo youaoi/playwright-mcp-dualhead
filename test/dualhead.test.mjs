@@ -10,6 +10,10 @@ import test from 'node:test';
 import dotenv from 'dotenv';
 import { chromium } from 'playwright';
 import {
+  clearSecretInputs,
+  markSecretInputs,
+  createPrefill,
+  isSameAsPrefilled,
   findMatchingEntries,
   isAllowedLoginUrl,
   performAutoLogin,
@@ -2065,4 +2069,171 @@ test('saving does not fall back to a new item when the shown target is gone', as
   } finally {
     bw.restore();
   }
+});
+
+const SAVED = { provider: 'bitwarden', itemId: 'p1', name: 'P', hosts: ['pre.example'], username: 'a@example.com', revisionDate: 'r1' };
+// Counts what reaches the server or the page's own handlers.
+const WATCH = `<script>window.sent = 0; window.trusted = 0;
+  addEventListener('submit', (e) => { window.sent += 1; e.preventDefault(); }, true);
+  addEventListener('input', (e) => { if (e.isTrusted) window.trusted += 1; }, true);</script>`;
+const valuesOf = (page) => page.evaluate(() => Array.from(document.querySelectorAll('input'), (el) => el.value));
+
+test('prefill types the saved values without submitting and leaves the challenge to the human', async () => {
+  const captcha = `${WATCH}<form><input type="email" name="email"><input type="password" name="password">
+    <input name="captcha"><button type="submit">ログイン</button></form>`;
+  await withSite({ '/login': captcha }, async (page) => {
+    await page.goto('https://pre.example/login');
+    const prefill = createPrefill(SAVED, { resolvePassword: async () => 'pw-pre-1' });
+    const filled = await prefill(page);
+    assert.deepEqual([filled.username, filled.password, filled.hasForm], ['a@example.com', 'pw-pre-1', false]);
+    assert.deepEqual(await valuesOf(page), ['a@example.com', 'pw-pre-1', '']);
+    assert.deepEqual(await page.evaluate(() => [window.sent, window.trusted]), [0, 0]);
+
+    await page.goto('https://other.example/login');
+    assert.equal(await prefill(page), null);
+    assert.deepEqual(await valuesOf(page), ['', '', '']);
+  });
+});
+
+test('prefill gives a refused item its identifiers only, and guesses nothing', async () => {
+  const { guard, cleanup } = tempGuard();
+  try {
+    const three = `<form><input name="company"><input name="userId"><input type="password" name="password"></form>`;
+    await withSite({ '/login': three }, async (page) => {
+      await page.goto('https://pre.example/login');
+      const resolvePassword = async () => 'pw-pre-2';
+      // No recorded form: the three inputs cannot be told apart.
+      assert.equal(await createPrefill(SAVED, { resolvePassword })(page), null);
+      assert.deepEqual(await valuesOf(page), ['', '', '']);
+
+      const entry = {
+        ...SAVED,
+        form: { v: 1, fields: [
+          { role: 'extra', selector: 'input[name="company"]', name: '会社ID', secret: false },
+          { role: 'username', selector: 'input[name="userId"]' },
+          { role: 'password', selector: 'input[name="password"]' },
+        ] },
+      };
+      guard.begin(entry);
+      guard.finish(entry, { rejected: true });
+      const filled = await createPrefill(entry, { guard, resolvePassword, resolveFields: async () => ({ 会社ID: 'acme' }) })(page);
+      assert.equal(filled.password, '');
+      assert.deepEqual(await valuesOf(page), ['acme', 'a@example.com', '']);
+      assert.equal(isSameAsPrefilled({ username: 'a@example.com', password: 'typed', fields: [] }, filled), false);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test('values sent unchanged are not offered again, and secret inputs can be emptied', async () => {
+  const prefilled = { username: 'a', password: 'p', values: ['acme'], hasForm: true };
+  const sent = { username: 'a', password: 'p', fields: [{ role: 'extra', value: 'acme' }] };
+  assert.equal(isSameAsPrefilled(sent, prefilled), true);
+  assert.equal(isSameAsPrefilled({ ...sent, password: 'new' }, prefilled), false);
+  // Without a recorded form, saving still adds it.
+  assert.equal(isSameAsPrefilled(sent, { ...prefilled, hasForm: false }), false);
+
+  await withSite({ '/login': '<input name="id" value="a"><input type="password" value="x"><input data-mcp-secret value="y">' }, async (page) => {
+    await page.goto('https://pre.example/login');
+    await clearSecretInputs(page);
+    assert.deepEqual(await valuesOf(page), ['a', '', '']);
+  });
+});
+
+// Keeps a trace of password lengths, which survives in the page for a later snapshot.
+const TRACE = `<form><input type="email" name="email"><input type="password" name="password"><input name="captcha">
+  <button type="submit">ログイン</button></form><p id="seen">trace</p>
+  <script>addEventListener('input', (e) => { if (e.target.name === 'password') document.getElementById('seen').textContent += ' len' + e.target.value.length; }, true);</script>`;
+
+test('browser tools are refused during a remote handoff and the password is gone afterwards', async () => {
+  for (const [handoffPrefill, trace] of [['all', /trace len10 len0/], ['off', /trace(?! len)/]]) {
+    await withMcp({ '/login': TRACE }, { handoffMode: 'remote', handoffPrefill }, async ({ call, origin }) => {
+      await call('browser_navigate', { url: `${origin}/login` });
+      const waiting = await call('browser_auto_login', { waitTimeoutSeconds: 5 });
+      assert.match(waiting.text, /Remote Handoff Ready/);
+      assert.doesNotMatch(waiting.text, /pw-local-1/);
+      for (const name of ['browser_snapshot', 'browser_take_screenshot', 'browser_auto_login', 'report_login_failure']) {
+        const refused = await call(name);
+        assert.equal(refused.isError, true, name);
+        assert.match(refused.text, /Waiting for the user/, name);
+      }
+
+      const url = new URL(waiting.text.match(/https?:\/\/\S+\/s\/\S+/)[0]);
+      const client = await connectWsClient(Number(url.port), url.pathname.replace('/s/', '/ws/'));
+      client.sendJson({ type: 'finish' });
+      await client.closePromise;
+      const after = await call('browser_snapshot');
+      assert.notEqual(after.isError, true);
+      assert.match(after.text, trace);
+    });
+  }
+});
+
+test('the local window is filled without counting as the human acting', async () => {
+  const require = createRequire(import.meta.url);
+  const core = createRequire(require.resolve('@playwright/mcp/package.json'))('playwright-core');
+  const launch = core.chromium.launch;
+  let browser;
+  core.chromium.launch = async (options) => (browser = await launch.call(core.chromium, { ...options, headless: true }));
+  const site = nodeHttp.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`${WATCH}<form><input type="email" name="email"><input type="password" name="password"><button>ログイン</button></form>`);
+  });
+  await new Promise((r) => site.listen(0, '127.0.0.1', r));
+  let activity = 0;
+  try {
+    const opened = openHandoffWindow({
+      url: `http://127.0.0.1:${site.address().port}/login`,
+      waitTimeoutSeconds: 5,
+      notify: false,
+      onUserActivity: () => { activity += 1; },
+      prefill: createPrefill({ ...SAVED, hosts: ['127.0.0.1'] }, { resolvePassword: async () => 'pw-pre-3' }),
+    });
+    await new Promise((r) => setTimeout(r, 2500));
+    const page = browser.contexts()[0].pages()[0];
+    assert.deepEqual(await valuesOf(page), ['a@example.com', 'pw-pre-3']);
+    assert.equal((await opened).status, 'timeout');
+    assert.equal(activity, 0);
+  } finally {
+    core.chromium.launch = launch;
+    await browser?.close().catch(() => {});
+    site.closeAllConnections?.();
+    await new Promise((r) => site.close(r));
+  }
+});
+
+test('prefill writes nothing once the page has moved to another site, or while a dialog is open', async () => {
+  const form = '<form><input type="email" name="email"><input type="password" name="password"></form>';
+  await withSite({ '/login': form }, async (page) => {
+    await page.goto('https://pre.example/login');
+    const prefill = createPrefill(SAVED, {
+      resolvePassword: async () => {
+        await page.goto('https://evil.example/login');
+        return 'pw-pre-4';
+      },
+    });
+    assert.equal(await prefill(page), null);
+    assert.deepEqual(await valuesOf(page), ['', '']);
+
+    await page.goto('https://pre.example/login');
+    page.on('dialog', () => {});
+    await page.evaluate(() => setTimeout(() => window.alert('x')));
+    await page.waitForEvent('dialog').catch(() => {});
+    const started = Date.now();
+    assert.equal(await createPrefill(SAVED, { resolvePassword: async () => 'pw-pre-4' })(page), null);
+    assert.ok(Date.now() - started < 10000);
+  });
+});
+
+test('clearing reaches shadow roots and passwords shown as text', async () => {
+  const body = `<input type="password" name="shown" value="x"><div id="host"></div>
+    <script>document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML = '<input type="password" value="y">';</script>`;
+  await withSite({ '/login': body }, async (page) => {
+    await page.goto('https://pre.example/login');
+    await markSecretInputs(page);
+    await page.locator('[name="shown"]').evaluate((el) => { el.type = 'text'; });
+    await clearSecretInputs(page);
+    assert.deepEqual(await page.locator('input').evaluateAll((all) => all.map((el) => el.value)), ['', '']);
+  });
 });

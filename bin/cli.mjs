@@ -71,6 +71,8 @@ Usage:
   playwright-mcp-dualhead reset-login-guard [<item name or id>] [--credentials-file <path>]
 
 Server options:
+  --handoff-prefill <mode>   Fill saved values into manual login pages: off (default), local, or all.
+                             all lets anyone holding the remote URL submit them
   --allow-unsafe-code        Expose browser_run_code_unsafe (runs arbitrary code on this machine; off by default)
   --storage-state <path>     Load/save browser cookies & localStorage (loads if present, saves on handoff)
   --credentials-file <path>  Enable browser_auto_login & sync_credentials using credential index JSON
@@ -341,6 +343,7 @@ async function main() {
     remoteBind: flags['remote-bind'] || process.env.PLAYWRIGHT_REMOTE_BIND || '127.0.0.1',
     remoteTtlSeconds: Number.isFinite(remoteTtl) ? remoteTtl : 300,
     notifyWebhook: flags['notify-webhook'] || process.env.PLAYWRIGHT_NOTIFY_WEBHOOK,
+    handoffPrefill: flags['handoff-prefill'] || process.env.PLAYWRIGHT_HANDOFF_PREFILL || 'off',
     allowUnsafeCode:
       Boolean(flags['allow-unsafe-code']) ||
       process.env.PLAYWRIGHT_ALLOW_UNSAFE_CODE === '1',

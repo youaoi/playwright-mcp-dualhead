@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { isAllowedLoginUrl } from './auto-login.mjs';
+import { isAllowedLoginUrl, isSameAsPrefilled } from './auto-login.mjs';
 import { CapturedCredentialStore } from './credential-capture.mjs';
 import { isLikelyLoginPath } from './auto-login.mjs';
 import { collectLoginFields } from './login-form.mjs';
@@ -390,6 +390,7 @@ export async function openHandoffWindow({
   credentialSave = null,
   onUserActivity,
   registerCancel,
+  prefill = null,
 }) {
   if (!isAllowedLoginUrl(url)) {
     throw new Error(`Only https:// or localhost URLs are allowed (got: ${url}).`);
@@ -436,6 +437,7 @@ export async function openHandoffWindow({
   });
 
   let latestState = existingState || { cookies: [], origins: [] };
+  let prefilled = null;
   let completionNotified = false;
   let finishing = false;
   let sawInitialLoad = false;
@@ -451,7 +453,7 @@ export async function openHandoffWindow({
     if (!canSaveToBitwarden) return { visible: false };
     const entries = typeof credentialSave?.loadEntriesFn === 'function' ? credentialSave.loadEntriesFn() : [];
     const summary = capturedStore.getOfferSummary(entries);
-    if (!summary.visible) return { visible: false };
+    if (!summary.visible || isSameAsPrefilled(capturedStore.peekRaw(), prefilled)) return { visible: false };
     const hint =
       summary.mode === 'overwrite'
         ? msg.saveBwOverwriteHint(summary.existingName || summary.host)
@@ -713,6 +715,12 @@ export async function openHandoffWindow({
   void sendDesktopNotification('Playwright MCP Dualhead', msg.notifyNeedAction(cleanReason), {
     enabled: notify,
   });
+  // Not awaited: the human may act while a slow form is still rendering.
+  void prefill?.(page)
+    .then((result) => {
+      prefilled = result;
+    })
+    .catch(() => {});
 
   if (!waitForActivity) {
     return { status: 'opened', alreadyOpen: false, url };

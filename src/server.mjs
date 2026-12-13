@@ -22,6 +22,8 @@ import {
   loadCredentialEntries,
   performAutoLogin,
   selectCredentialEntry,
+  clearSecretInputs,
+  createPrefill,
 } from './auto-login.mjs';
 import { createLoginGuard, loginGuardPath } from './login-guard.mjs';
 import { ensureBitwardenSessionOnStartup } from './providers/bitwarden.mjs';
@@ -45,6 +47,7 @@ import { redactText, redactToolResult } from './redact.mjs';
 import {
   getRemoteHandoffState,
   startRemoteHandoff,
+  isRemoteHandoffActive,
 } from './remote-handoff.mjs';
 import { resolveLatestChromeUserAgent } from './resolve-ua.mjs';
 
@@ -214,7 +217,7 @@ export function buildServerInstructions({ credentialsEnabled = false, handoffMod
     `1. Navigate with \`browser_navigate\`. ${loginStep}`,
     `2. ${handoffSummary}`,
     'Leave risky or ambiguous steps to the human with `handoff_to_human`.',
-    '3. If `browser_auto_login` or `handoff_to_human` returns `### Remote Handoff Ready`, `### Remote Handoff In Progress`, or `### Human Handoff In Progress`: DO NOT poll in a loop. Immediately reply to the user with the one-time URL verbatim (if provided), ask them to finish and tap "Done & Close", and wait for their reply.',
+    '3. If `browser_auto_login` or `handoff_to_human` returns `### Remote Handoff Ready`, `### Remote Handoff In Progress`, or `### Human Handoff In Progress`: DO NOT poll in a loop. While a remote handoff is open, other browser tools are refused. Immediately reply to the user with the one-time URL verbatim (if provided), ask them to finish and tap "Done & Close", and wait for their reply.',
     '4. Once the user replies that they finished, call `handoff_to_human` once (or `browser_snapshot`) to confirm completion and continue automating the authenticated page.',
   ].join('\n');
 }
@@ -227,6 +230,10 @@ async function getSnapshotContent(client) {
     return [];
   }
 }
+
+const PREFILL_MODES = ['off', 'local', 'all'];
+// While the human holds the live page, the AI may neither read nor touch it.
+const DURING_REMOTE_HANDOFF = new Set([HANDOFF_TOOL.name, SYNC_CREDENTIALS_TOOL.name]);
 
 export function resolveHandoffMode({ handoffMode, remoteUrl, remoteTunnel } = {}) {
   const clean = String(handoffMode || '').trim().toLowerCase();
@@ -272,6 +279,9 @@ function formatBitwardenSaveNote(bitwardenSave) {
   return `\nBitwarden: Save failed (${bitwardenSave.error}).`;
 }
 
+// Set while a remote handoff is being set up, before its session exists.
+let preparingRemote = 0;
+
 async function runHumanHandoff({
   client,
   page,
@@ -287,6 +297,8 @@ async function runHumanHandoff({
   targetOverride,
   remoteConfig = {},
   credentialSave = null,
+  localPrefill = null,
+  remotePrefill = null,
 }) {
   const existingRemote = getRemoteHandoffState();
   const seconds = clampWaitTimeoutSeconds(waitTimeoutSeconds);
@@ -338,21 +350,31 @@ async function runHumanHandoff({
     if (targetUrl && page.url() !== targetUrl) {
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
     }
-    return startRemoteHandoff({
-      page,
-      reason: bannerReason,
-      lang,
-      remoteUrl: remoteConfig.remoteUrl,
-      remoteTunnel: remoteConfig.remoteTunnel,
-      remotePort: remoteConfig.remotePort,
-      remoteBind: remoteConfig.remoteBind,
-      ttlSeconds: remoteConfig.remoteTtlSeconds,
-      notifyWebhook: remoteConfig.notifyWebhook,
-      storagePath,
-      persistStateFn: persistContextStorageState,
-      credentialSave,
-      onClientConnect,
-    });
+    preparingRemote += 1;
+    try {
+      const prefilled = remotePrefill ? await remotePrefill(page).catch(() => null) : null;
+      return await startRemoteHandoff({
+        page,
+        reason: bannerReason,
+        lang,
+        remoteUrl: remoteConfig.remoteUrl,
+        remoteTunnel: remoteConfig.remoteTunnel,
+        remotePort: remoteConfig.remotePort,
+        remoteBind: remoteConfig.remoteBind,
+        ttlSeconds: remoteConfig.remoteTtlSeconds,
+        notifyWebhook: remoteConfig.notifyWebhook,
+        storagePath,
+        persistStateFn: persistContextStorageState,
+        credentialSave,
+        onClientConnect,
+        prefilled,
+      });
+    } catch (err) {
+      await clearSecretInputs(page);
+      throw err;
+    } finally {
+      preparingRemote -= 1;
+    }
   };
 
   if (effectiveMode === 'remote') {
@@ -408,6 +430,7 @@ async function runHumanHandoff({
         targetOverride: 'remote',
         remoteConfig,
         credentialSave,
+        remotePrefill,
       });
     }
     const snap = await getSnapshotContent(client);
@@ -446,6 +469,7 @@ async function runHumanHandoff({
       waitForActivity: true,
       waitTimeoutSeconds: seconds,
       credentialSave,
+      prefill: localPrefill,
       onUserActivity: remoteHandle ? () => remoteHandle.cancel() : undefined,
       registerCancel: remoteHandle
         ? (fn) => {
@@ -601,7 +625,13 @@ async function createDualheadRuntime(options = {}) {
     notifyWebhook,
     viewportSize,
     allowUnsafeCode = false,
+    handoffPrefill = 'off',
   } = options;
+  const requestedPrefill = String(handoffPrefill || 'off').trim().toLowerCase();
+  const prefillMode = PREFILL_MODES.includes(requestedPrefill) ? requestedPrefill : 'off';
+  if (prefillMode !== requestedPrefill) {
+    console.error(`[playwright-mcp-dualhead] Unknown handoff prefill mode "${handoffPrefill}"; using "off".`);
+  }
   const resolvedCredentialsPath = credentialsPath || bitwardenPath;
   const resolvedHandoffMode = resolveHandoffMode({ handoffMode, remoteUrl, remoteTunnel });
   const remoteConfig = {
@@ -719,6 +749,18 @@ async function createDualheadRuntime(options = {}) {
     const handleToolCall = async (request) => {
       const { name, arguments: args = {} } = request.params;
       console.error(`[playwright-mcp-dualhead] Tool call: ${name}`);
+
+      if ((preparingRemote > 0 || isRemoteHandoffActive()) && !DURING_REMOTE_HANDOFF.has(name)) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: '### Waiting for the user\nThe user holds the browser through the remote handoff link, so browser tools are unavailable until they tap "Done & Close" or the link expires. Do not poll. Ask them to reply when finished, then call `handoff_to_human`.',
+            },
+          ],
+          isError: true,
+        };
+      }
 
       // Once the caller moves on, an error on screen no longer belongs to that login.
       if ([AUTO_LOGIN_TOOL.name, HANDOFF_TOOL.name, 'browser_navigate', 'browser_tabs'].includes(name)) {
@@ -927,8 +969,28 @@ async function createDualheadRuntime(options = {}) {
           };
         }
 
-        const manualLogin = (reasonMessage) =>
+        const providerContext = {
+          secrets,
+          secretsPath,
+          lang,
+          notify,
+          timeoutSeconds: waitSec,
+        };
+        // Saved values for the human, so that only the challenge is left to do.
+        const prefillOptions = (withPassword) => {
+          if (prefillMode === 'off') return {};
+          const prefill = createPrefill(selection.entry, {
+            resolveUsername: (entry) => resolveEntryUsername(entry, providerContext),
+            resolvePassword: (entry) => resolveEntryPassword(entry, providerContext),
+            resolveFields: (entry) => resolveEntryFields(entry, providerContext),
+            guard: loginGuard,
+            withPassword,
+          });
+          return { localPrefill: prefill, remotePrefill: prefillMode === 'all' ? prefill : null };
+        };
+        const manualLogin = (reasonMessage, { bannerReason = msg.defaultLoginReason, withPassword = true } = {}) =>
           runHumanHandoff({
+            ...prefillOptions(withPassword),
             client,
             page,
             targetUrl: page.url(),
@@ -937,7 +999,7 @@ async function createDualheadRuntime(options = {}) {
             lang,
             notify,
             reasonMessage,
-            bannerReason: msg.defaultLoginReason,
+            bannerReason,
             waitTimeoutSeconds: waitSec,
             handoffMode: resolvedHandoffMode,
             remoteConfig,
@@ -972,13 +1034,6 @@ async function createDualheadRuntime(options = {}) {
         }
         pendingMapping = null;
 
-        const providerContext = {
-          secrets,
-          secretsPath,
-          lang,
-          notify,
-          timeoutSeconds: waitSec,
-        };
         // A custom value may go into a readable input only if it is a known identifier.
         let fieldInfo = null;
         if (mapping?.some((m) => m.value !== 'username' && m.value !== 'password')) {
@@ -1028,21 +1083,11 @@ async function createDualheadRuntime(options = {}) {
         if (outcome.ok) lastSubmission = { entry: selection.entry, page, at: Date.now() };
 
         if (!outcome.ok && (outcome.reason === 'challenge' || outcome.reason === 'manual_handoff')) {
-          return runHumanHandoff({
-            client,
-            page,
-            targetUrl: page.url(),
-            userAgent,
-            storagePath: storageStatePath,
-            lang,
-            notify,
-            reasonMessage: outcome.message,
-            bannerReason:
-              outcome.reason === 'manual_handoff' ? msg.defaultBwManualReason : msg.defaultChallengeReason,
-            waitTimeoutSeconds: waitSec,
-            handoffMode: resolvedHandoffMode,
-            remoteConfig,
-            credentialSave: credentialSaveConfig,
+          // manual_handoff means the password could not be read; asking again would only prompt twice.
+          const unreadable = outcome.reason === 'manual_handoff';
+          return manualLogin(outcome.message, {
+            bannerReason: unreadable ? msg.defaultBwManualReason : msg.defaultChallengeReason,
+            withPassword: !unreadable,
           });
         }
 

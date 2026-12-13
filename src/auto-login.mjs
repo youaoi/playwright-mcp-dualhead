@@ -227,7 +227,7 @@ const HINTS = {
 };
 
 /** Fill empty "confirm" inputs of the anchor's form with the password or the username. */
-async function fillConfirmInputs(anchor, username) {
+async function fillConfirmInputs(anchor, username, write = (locator, value) => locator.fill(value, { timeout: 2000 })) {
   const token = `mcp-${Math.random().toString(36).slice(2, 10)}`;
   try {
     const found = await anchor.evaluate(
@@ -265,7 +265,7 @@ async function fillConfirmInputs(anchor, username) {
     for (const field of found || []) {
       const value = field.password ? await anchor.inputValue() : field.identifier ? username : '';
       if (!value) continue;
-      await anchor.page().locator(`[data-mcp-confirm="${token}-${field.index}"]`).fill(value, { timeout: 2000 });
+      await write(anchor.page().locator(`[data-mcp-confirm="${token}-${field.index}"]`), value, field.password);
     }
   } catch {
     // Best effort: a form left incomplete is reported by the site.
@@ -302,8 +302,8 @@ export async function listLoginInputs(page) {
   return inputs.map((field) => ({ ...field, selector: `[data-mcp-input="${token}-${field.input}"]` }));
 }
 
-async function inspectLoginForm(page) {
-  return page.evaluate((hints) => {
+async function inspectLoginForm(page, { ignoreCaptcha = false } = {}) {
+  return page.evaluate(({ hints, skipCaptcha }) => {
     const confirmRe = new RegExp(hints?.confirm, 'i');
     const codeRe = new RegExp(hints?.code, 'i');
     const isConfirm = (el) => {
@@ -330,7 +330,12 @@ async function inspectLoginForm(page) {
       scope.querySelectorAll(
         'input[type="email"], input[type="text"], input:not([type]), input[type="tel"]',
       ),
-    ).filter((el) => isVisible(el) && !el.disabled && !el.readOnly);
+    ).filter(
+      (el) =>
+        isVisible(el) && !el.disabled && !el.readOnly &&
+        // Left to the human, so it does not make the rest of the form unclear.
+        !(skipCaptcha && /captcha|画像認証/i.test(`${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') || ''}`)),
+    );
 
     const scoreCandidate = (el) => {
       const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
@@ -418,7 +423,7 @@ async function inspectLoginForm(page) {
       hasUserField: Boolean(bestUser),
       hasSubmitButton: Boolean(submitBtn),
     };
-  }, HINTS);
+  }, { hints: HINTS, skipCaptcha: ignoreCaptcha });
 }
 
 async function submitAndWait(page, triggerLocator, hasSubmitButton, submitLocator) {
@@ -508,6 +513,182 @@ export async function clearPasswordInputs(page) {
     await input.fill('', { timeout: 1000 }).catch(() => {});
   }
 }
+
+const PREFILL_WAIT_MS = 5000;
+const PREFILL_LIMIT_MS = 20000;
+const PAGE_WAIT_MS = 2000;
+
+/** The result of the promise, or null once it takes too long (an open dialog stalls evaluate). */
+async function settleWithin(promise, ms) {
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms, null);
+  });
+  try {
+    return await Promise.race([promise.catch(() => null), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Type a value without trusted events, so it does not count as activity of the
+ * human. Never overwrites, a secret only goes into a password input, and the
+ * page must still be the checked one at the moment of writing.
+ */
+async function setQuietly(locator, value, secret, { origin, until }) {
+  return locator.evaluate(
+    (el, [next, isSecret, expected, deadline]) => {
+      if (window.location.origin !== expected || Date.now() > deadline) return false;
+      if (el.value || el.disabled || el.readOnly || (isSecret && el.type !== 'password')) return false;
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, next);
+      if (isSecret) el.setAttribute('data-mcp-secret', '');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    },
+    [value, secret, origin, until],
+    { timeout: 2000 },
+  );
+}
+
+/**
+ * Fill a page handed to the human with the saved values, without submitting.
+ * Resolves to what was filled, or null when nothing was.
+ */
+export function createPrefill(entry, { resolveUsername, resolvePassword, resolveFields, guard, withPassword = true } = {}) {
+  // Shared by both windows, so the password manager is asked once.
+  let username;
+  let password;
+  let extras;
+  const fetchUsername = async () => {
+    username ??= entry.username || (await resolveUsername?.(entry).catch(() => '')) || '';
+    return username;
+  };
+  const fetchPassword = async () => {
+    password ??= entry.password || (await resolvePassword?.(entry).catch(() => '')) || '';
+    rememberPassword(password);
+    return password;
+  };
+  const fetchExtras = async () => {
+    extras ??= (await resolveFields?.(entry).catch(() => ({}))) ?? {};
+    return extras;
+  };
+  // Only the site the item belongs to.
+  const ownSite = (page) => findMatchingEntries([entry], page.url()).length > 0;
+
+  const fill = async (page, until) => {
+    if (!(await settleWithin(page.evaluate(() => true), PAGE_WAIT_MS)) || !ownSite(page)) return null;
+    const recorded = entry.form?.fields ?? [];
+    await page
+      .locator(['input[type="password"]', 'input[type="email"]', ...recorded.map((f) => f.selector)].join(', '))
+      .locator('visible=true')
+      .first()
+      .waitFor({ timeout: PREFILL_WAIT_MS })
+      .catch(() => {});
+    if (!ownSite(page)) return null;
+    const site = { origin: new URL(page.url()).origin, until };
+
+    // A refused or rate-limited item gets its identifiers only.
+    const secretsAllowed = withPassword && !guard?.check(entry);
+    const filled = { username: '', password: '', values: [], hasForm: recorded.length > 0 };
+    let count = 0;
+    const write = (locator, value, secret) => setQuietly(locator, value, secret, site);
+    const put = async (locator, value, secret) => {
+      if (!value || !(await write(locator, value, secret).catch(() => false))) return false;
+      count += 1;
+      return true;
+    };
+
+    let present = await visibleRecordedFields(page, recorded);
+    // The password without the recorded ID means the page changed.
+    const has = (list, role) => list.some((item) => (item.field ?? item).role === role);
+    if (has(present, 'password') && has(recorded, 'username') && !has(present, 'username')) present = [];
+
+    let userLocator = null;
+    let passwordLocator = null;
+    if (present.length > 0) {
+      for (const { field, locator } of present) {
+        const secret = field.role === 'password' || Boolean(field.secret);
+        if (secret && !secretsAllowed) continue;
+        let value;
+        if (field.role === 'username') value = await fetchUsername();
+        else if (field.role === 'password') value = await fetchPassword();
+        else {
+          const all = await fetchExtras();
+          value = Object.hasOwn(all, field.name) ? String(all[field.name]) : '';
+          if (secret) rememberPassword(value);
+        }
+        if (!(await put(locator, value, secret))) continue;
+        if (field.role === 'username') filled.username = value;
+        else if (field.role === 'password') filled.password = value;
+        else filled.values.push(value);
+        if (field.role === 'password') passwordLocator = locator;
+        else userLocator = locator;
+      }
+    } else {
+      const plan = await inspectLoginForm(page, { ignoreCaptcha: true });
+      if (!plan || plan.mode === 'ambiguous') return null;
+      if (plan.hasUserField) {
+        const locator = page.locator(`[data-mcp-autologin-user="${plan.token}"]`);
+        const value = await fetchUsername();
+        if (await put(locator, value, false)) {
+          filled.username = value;
+          userLocator = locator;
+        }
+      }
+      if (plan.mode === 'password_step' && secretsAllowed) {
+        const locator = page.locator(`[data-mcp-autologin-pw="${plan.token}"]`);
+        const value = await fetchPassword();
+        if (await put(locator, value, true)) {
+          filled.password = value;
+          passwordLocator = locator;
+        }
+      }
+    }
+
+    const anchor = passwordLocator || userLocator;
+    if (anchor) await fillConfirmInputs(anchor, await fetchUsername(), write);
+    return count > 0 ? filled : null;
+  };
+
+  return (page, { limitMs = PREFILL_LIMIT_MS } = {}) => settleWithin(fill(page, Date.now() + limitMs), limitMs);
+}
+
+/** True when the human sent exactly what was filled in, so there is nothing new to save. */
+export function isSameAsPrefilled(captured, prefilled) {
+  if (!prefilled?.hasForm || !captured) return false;
+  return (
+    captured.username === prefilled.username &&
+    captured.password === prefilled.password &&
+    (captured.fields ?? []).filter((f) => f.role === 'extra').every((f) => prefilled.values.includes(f.value))
+  );
+}
+
+/** Mark every secret input, and empty it when asked. */
+async function sweepSecretInputs(page, empty) {
+  const sweep = (clear) => {
+    const walk = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) walk(el.shadowRoot);
+        if (el.tagName !== 'INPUT') continue;
+        const masked = (window.getComputedStyle(el).webkitTextSecurity || 'none') !== 'none';
+        // The mark survives a "show password" toggle, for clearing and redaction.
+        if (el.type === 'password' || masked || el.hasAttribute('data-mcp-secret')) el.__mcpWasPassword = true;
+        if (!clear || !el.__mcpWasPassword || !el.value) continue;
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, '');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    };
+    walk(document);
+  };
+  for (const frame of page.frames?.() ?? []) {
+    await settleWithin(frame.evaluate(sweep, empty), PAGE_WAIT_MS);
+  }
+}
+
+export const markSecretInputs = (page) => sweepSecretInputs(page, false);
+export const clearSecretInputs = (page) => sweepSecretInputs(page, true);
 
 /** Judge a submitted password, record the verdict, and build the outcome. */
 async function settleSubmission(page, entry, guard, submitted, message) {

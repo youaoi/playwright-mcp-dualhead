@@ -191,6 +191,7 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 | --- | --- |
 | `--storage-state <path>` | Cookie と `localStorage` の読込／保存先（`chmod 600`） |
 | `--credentials-file <path>` | パスワード非保存のインデックス JSON を指定して `browser_auto_login` / `sync_credentials` を有効化 |
+| `--handoff-prefill <off\|local\|all>` | `browser_auto_login` が手動ログインに切り替わるとき（画像認証など）に、保存した値を入力して渡します（送信はしません）。`off`（既定）、`local`（手元の窓だけ）、`all`（遠隔の画面も。**URLを知る人はそのまま送信できます**）。`PLAYWRIGHT_HANDOFF_PREFILL` でも指定できます。遠隔の引き継ぎ中は、設定に関係なく他のブラウザ操作を拒否します。ただし完全な防壁ではなく、AIが事前にページへ仕込んだスクリプトは動き続けます |
 | `--allow-unsafe-code` | `browser_run_code_unsafe`（このマシンで任意のコードを実行）を有効化。既定は無効。`PLAYWRIGHT_ALLOW_UNSAFE_CODE=1` でも可 |
 | `--bitwarden-file <path>` | `--credentials-file` の後方互換エイリアス |
 | `--bitwarden-folder <name>` | サーバー稼働中の `sync_credentials`・手動ログイン保存先となる既定 Bitwarden フォルダ名 |
