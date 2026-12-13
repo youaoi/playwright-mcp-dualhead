@@ -21,6 +21,7 @@ import {
   performAutoLogin,
   selectCredentialEntry,
 } from './auto-login.mjs';
+import { createLoginGuard, loginGuardPath } from './login-guard.mjs';
 import { ensureBitwardenSessionOnStartup } from './providers/bitwarden.mjs';
 import {
   isBitwardenCliAvailable,
@@ -619,6 +620,9 @@ async function createDualheadRuntime(options = {}) {
   await client.connect(clientTransport);
 
   const credentialsEnabled = Boolean(resolvedCredentialsPath);
+  const loginGuard = credentialsEnabled
+    ? createLoginGuard(loginGuardPath(resolvedCredentialsPath))
+    : null;
   const credentialSaveConfig =
     credentialsEnabled && isBitwardenCliAvailable()
       ? {
@@ -835,6 +839,26 @@ async function createDualheadRuntime(options = {}) {
           };
         }
 
+        const manualLogin = (reasonMessage) =>
+          runHumanHandoff({
+            client,
+            page,
+            targetUrl: page.url(),
+            userAgent,
+            storagePath: storageStatePath,
+            lang,
+            notify,
+            reasonMessage,
+            bannerReason: msg.defaultLoginReason,
+            waitTimeoutSeconds: waitSec,
+            handoffMode: resolvedHandoffMode,
+            remoteConfig,
+            credentialSave: credentialSaveConfig,
+          });
+        // Checked before anything is fetched or typed.
+        const blocked = loginGuard.check(selection.entry);
+        if (blocked) return manualLogin(blocked);
+
         let outcome;
         try {
           const providerContext = {
@@ -848,10 +872,13 @@ async function createDualheadRuntime(options = {}) {
             resolvePassword: (entry) => resolveEntryPassword(entry, providerContext),
             resolveUsername: (entry) => resolveEntryUsername(entry, providerContext),
             resolveFields: (entry) => resolveEntryFields(entry, providerContext),
+            guard: loginGuard,
           });
         } catch (err) {
           outcome = { ok: false, reason: 'error', message: `Auto-login failed: ${err.message}` };
         }
+
+        if (outcome.reason === 'guard') return manualLogin(outcome.message);
 
         if (!outcome.ok && (outcome.reason === 'challenge' || outcome.reason === 'manual_handoff')) {
           return runHumanHandoff({

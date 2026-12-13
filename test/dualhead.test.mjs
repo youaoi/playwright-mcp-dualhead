@@ -32,6 +32,7 @@ import {
   startRemoteHandoff,
 } from '../src/remote-handoff.mjs';
 import { redactText, redactToolResult, watchPassword } from '../src/redact.mjs';
+import { createLoginGuard, loginGuardPath, resetLoginGuard } from '../src/login-guard.mjs';
 import { hasConflictingExtra, mergeItemFields, planCustomFields } from '../src/login-form.mjs';
 import {
   encodeRfc2047Header,
@@ -329,8 +330,12 @@ test('performAutoLogin resolves password lazily only when submitting password st
       },
       click: async () => {},
       press: async () => {},
+      count: async () => 0, // the password input is gone after submitting
+      getAttribute: async () => null,
+      all: async () => [],
     }),
     waitForLoadState: async () => {},
+    waitForTimeout: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
 
   const entry = {
@@ -1414,7 +1419,7 @@ else if (cmd === 'edit') { const item = { ...stdin(), id }; save(load().map((i) 
 }
 
 const SHOW_SUBMITTED =
-  'onsubmit="event.preventDefault(); document.title = [...new FormData(this).values()].join(String.fromCharCode(124))"';
+  'onsubmit="event.preventDefault(); document.title = [...new FormData(this).values()].join(String.fromCharCode(124)); this.remove()"';
 const THREE_FIELDS = `<form ${SHOW_SUBMITTED}>
   <label>会社ID <input name="company"></label>
   <label>ユーザーID <input name="userId"></label>
@@ -1587,4 +1592,139 @@ test('screens swapped under one URL keep their fields; other pages do not leak i
     store.peekRaw().fields.map((f) => f.label),
     ['company', 'user', 'pw'],
   );
+});
+
+const loginPage = (onSubmit) => `<form onsubmit="event.preventDefault(); document.title = Number(document.title || 0) + 1; ${onSubmit}">
+  <input name="user"><input type="password" name="password"><button type="submit">ログイン</button></form>`;
+const REJECTING = loginPage('');
+const ACCEPTING = loginPage('setTimeout(() => this.remove(), 200)');
+
+function tempGuard(options) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-'));
+  const statePath = loginGuardPath(path.join(dir, 'credentials.json'));
+  return {
+    statePath,
+    guard: createLoginGuard(statePath, options),
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+const GUARDED = { provider: 'bitwarden', itemId: 'item-1', name: 'Site', username: 'taro', revisionDate: 'r1' };
+const RECORDED = {
+  fields: [
+    { role: 'username', selector: 'input[name="user"]' },
+    { role: 'password', selector: 'input[name="password"]' },
+  ],
+};
+
+for (const [label, form] of [['detected', undefined], ['recorded', RECORDED]]) {
+  test(`a rejected password is never submitted twice (${label} form)`, async () => {
+    const { guard, statePath, cleanup } = tempGuard();
+    try {
+      await withSite({ '/login': REJECTING }, async (page) => {
+        const entry = { ...GUARDED, form };
+        const login = () => performAutoLogin(page, entry, { guard, resolvePassword: async () => 'wrong-pw' });
+        await page.goto('https://reject.example/login');
+        const first = await login();
+        assert.equal(first.reason, 'rejected');
+        assert.equal(await page.title(), '1');
+        assert.equal(await page.locator('[name="password"]').inputValue(), '');
+
+        const second = await login();
+        assert.equal(second.reason, 'guard');
+        assert.equal(await page.title(), '1');
+
+        // Survives a restart, and only an edit of the item (or the CLI) lifts it.
+        const reloaded = createLoginGuard(statePath);
+        assert.match(reloaded.check(entry), /rejected/);
+        assert.equal(reloaded.check({ ...entry, revisionDate: 'r2' }), null);
+        assert.doesNotMatch(fs.readFileSync(statePath, 'utf8'), /wrong-pw|taro/);
+        assert.equal(fs.statSync(statePath).mode & 0o777, 0o600);
+        assert.deepEqual(resetLoginGuard(statePath, 'item-1'), ['Site']);
+        assert.equal(reloaded.check(entry), null);
+      });
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+test('an accepted login is not treated as rejected', async () => {
+  const { guard, cleanup } = tempGuard();
+  try {
+    await withSite({ '/login': ACCEPTING }, async (page) => {
+      await page.goto('https://accept.example/login');
+      const outcome = await performAutoLogin(page, GUARDED, { guard, resolvePassword: async () => 'right-pw' });
+      assert.equal(outcome.ok, true);
+      assert.equal(guard.check(GUARDED), null);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test('the login guard limits attempts per item and blocks overlapping ones', () => {
+  let now = 1_000_000;
+  const { guard, statePath, cleanup } = tempGuard({ clock: () => now });
+  try {
+    assert.equal(guard.begin(GUARDED), null);
+    assert.match(guard.begin(GUARDED), /in progress/);
+    guard.finish(GUARDED);
+    for (let i = 0; i < 2; i += 1) {
+      assert.equal(guard.begin(GUARDED), null);
+      guard.finish(GUARDED);
+    }
+    assert.match(guard.begin(GUARDED), /3 times/);
+    assert.equal(guard.check({ ...GUARDED, itemId: 'item-2' }), null);
+    now += 15 * 60 * 1000;
+    assert.equal(guard.check(GUARDED), null);
+
+    fs.writeFileSync(statePath, '{broken');
+    assert.match(guard.check(GUARDED), /cannot be read/);
+    assert.match(guard.begin(GUARDED), /cannot be read/);
+    resetLoginGuard(statePath);
+    assert.equal(guard.check(GUARDED), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test('verdicts follow the submitted field, not any password box', async () => {
+  const cases = [
+    // Hidden while checking, then shown again with an error.
+    ['rejected', loginPage("this.style.display = 'none'; setTimeout(() => (this.style.display = ''), 2500)")],
+    // A captcha appears together with the refusal.
+    ['challenge', loginPage("document.body.insertAdjacentHTML('beforeend', '<div class=g-recaptcha></div>')")],
+    // Accepted, then asked for a second PIN.
+    ['submitted', loginPage("this.outerHTML = '<input type=password name=pin>'")],
+    // Accepted, then asked to replace an expired password.
+    ['submitted', loginPage("this.outerHTML = '<input type=password name=password autocomplete=new-password>'")],
+  ];
+  for (const [expected, body] of cases) {
+    const { guard, cleanup } = tempGuard();
+    try {
+      await withSite({ '/login': body }, async (page) => {
+        await page.goto('https://verdict.example/login');
+        const outcome = await performAutoLogin(page, GUARDED, { guard, resolvePassword: async () => 'pw-1234' });
+        assert.equal(outcome.reason, expected, body);
+        assert.equal(guard.check(GUARDED) !== null, expected !== 'submitted', body);
+      });
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test('a blocked submission leaves no password typed into the form', async () => {
+  for (const form of [undefined, RECORDED]) {
+    await withSite({ '/login': REJECTING }, async (page) => {
+      await page.goto('https://blocked.example/login');
+      // Passes the earlier check but is refused at submit time (another attempt got there first).
+      const guard = { begin: () => 'in progress', finish: () => {} };
+      const outcome = await performAutoLogin(page, { ...GUARDED, form }, { guard, resolvePassword: async () => 'pw-1234' });
+      assert.equal(outcome.reason, 'guard');
+      assert.equal(await page.locator('[name="password"]').inputValue(), '');
+      assert.equal(await page.title(), '');
+    });
+  }
 });

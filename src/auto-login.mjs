@@ -343,12 +343,81 @@ async function visibleRecordedFields(page, fields) {
   return present;
 }
 
+const SETTLE_MS = 8000;
+const GONE_FOR_MS = 1000;
+
+function hasLeftLoginPage(url, submittedUrl) {
+  try {
+    return new URL(url).pathname !== new URL(submittedUrl).pathname && !isLikelyLoginPath(url);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the site refused the password: the field it was typed into (matched by
+ * name, so a later PIN or new-password screen does not count) is still on screen.
+ * A form hidden in place may come back, so only leaving the page ends the watch
+ * early.
+ */
+async function passwordWasRejected(page, submitted) {
+  const byName = submitted.name ? `[name=${JSON.stringify(submitted.name)}]` : '';
+  const inputs = page.locator(`input[type="password"]:not([autocomplete="new-password"])${byName}:visible`);
+  const deadline = Date.now() + SETTLE_MS;
+  let goneSince = null;
+  while (Date.now() < deadline) {
+    const count = await inputs.count().catch(() => null);
+    if (count === 0) {
+      goneSince ??= Date.now();
+      if (Date.now() - goneSince >= GONE_FOR_MS && hasLeftLoginPage(page.url(), submitted.url)) return false;
+    } else {
+      goneSince = null;
+    }
+    await page.waitForTimeout(250);
+  }
+  return goneSince === null;
+}
+
+/** So that clicking the button again cannot resend the refused password. */
+async function clearPasswordInputs(page) {
+  for (const input of await page.locator('input[type="password"]:visible').all()) {
+    await input.fill('', { timeout: 1000 }).catch(() => {});
+  }
+}
+
+/** Judge a submitted password, record the verdict, and build the outcome. */
+async function settleSubmission(page, entry, guard, submitted, message) {
+  // A closed or navigating page must not leave the attempt without a verdict.
+  const rejected = await passwordWasRejected(page, submitted).catch(() => false);
+  guard?.finish(entry, { rejected });
+  if (rejected) await clearPasswordInputs(page).catch(() => {});
+  if (await detectChallenge(page).catch(() => false)) {
+    return {
+      ok: false,
+      reason: 'challenge',
+      message: `Credentials submitted for "${entry.name}", but a verification/CAPTCHA challenge appeared on ${page.url()}.`,
+    };
+  }
+  if (rejected) {
+    return {
+      ok: false,
+      reason: 'rejected',
+      message: `The login for "${entry.name}" appears to have been rejected: a password field is still shown on ${page.url()}. Do NOT retry and do not submit this form again, as repeated failures can lock the account. Call \`handoff_to_human\` so the user can log in and save the correct password.`,
+    };
+  }
+  return { ok: true, reason: 'submitted', message: `${message} Current URL: ${page.url()}` };
+}
+
+function guardError(reason) {
+  return Object.assign(new Error(reason), { code: 'LOGIN_GUARD' });
+}
+
 /**
  * Fill the fields recorded in `entry.form`, over up to three screens.
  * Returns true once the password was submitted; false leaves the rest to the
  * heuristic flow. Passwords only ever go into type=password inputs.
  */
-async function loginWithRecordedForm(page, form, getValue) {
+async function loginWithRecordedForm(page, form, getValue, beforePasswordSubmit) {
   const done = new Set();
   for (let step = 0; step < 3; step += 1) {
     const present = (await visibleRecordedFields(page, form.fields)).filter(
@@ -364,7 +433,7 @@ async function loginWithRecordedForm(page, form, getValue) {
     }
 
     let last = null;
-    let passwordFilled = false;
+    let passwordLocator = null;
     for (const { field, locator } of present) {
       const secret = field.role === 'password' || field.secret;
       if (secret && (await locator.getAttribute('type').catch(() => null)) !== 'password') return false;
@@ -379,11 +448,12 @@ async function loginWithRecordedForm(page, form, getValue) {
       }
       done.add(field.selector);
       last = locator;
-      if (field.role === 'password') passwordFilled = true;
+      if (field.role === 'password') passwordLocator = locator;
     }
 
+    if (passwordLocator) await beforePasswordSubmit(passwordLocator);
     await submitFrom(page, last);
-    if (passwordFilled) return true;
+    if (passwordLocator) return true;
 
     const next = form.fields.find((f) => f.role === 'password');
     if (next) {
@@ -401,7 +471,13 @@ async function loginWithRecordedForm(page, form, getValue) {
  * Execute 1-step or 2-step login on page using entry, fetching password lazily via resolvePassword if needed.
  */
 export async function performAutoLogin(page, entry, options = {}) {
-  const { resolvePassword, resolveUsername, resolveFields } = options;
+  const { resolvePassword, resolveUsername, resolveFields, guard } = options;
+  let submission = null;
+  const beforePasswordSubmit = async (locator) => {
+    submission = { name: await locator.getAttribute('name').catch(() => null), url: page.url() };
+    const reason = guard?.begin(entry);
+    if (reason) throw guardError(reason);
+  };
   const resolvedUsername = entry.username || (resolveUsername ? await resolveUsername(entry) : '');
   if (await detectChallenge(page)) {
     return {
@@ -429,27 +505,26 @@ export async function performAutoLogin(page, entry, options = {}) {
         const value = Object.hasOwn(extras, field.name) ? String(extras[field.name]) : '';
         rememberPassword(value);
         return value;
-      });
+      }, beforePasswordSubmit);
     } catch (err) {
+      // Nothing may stay typed in a form that was not submitted through the guard.
+      await clearPasswordInputs(page).catch(() => {});
+      const reasons = { MANUAL_HANDOFF: 'manual_handoff', LOGIN_GUARD: 'guard' };
       return {
         ok: false,
-        reason: err?.code === 'MANUAL_HANDOFF' ? 'manual_handoff' : 'credential_fetch_failed',
+        reason: reasons[err?.code] || 'credential_fetch_failed',
         message: err.message,
       };
     }
+    if (!submitted) await clearPasswordInputs(page).catch(() => {});
     if (submitted) {
-      if (await detectChallenge(page)) {
-        return {
-          ok: false,
-          reason: 'challenge',
-          message: `Credentials submitted for "${entry.name}", but a verification/CAPTCHA challenge appeared on ${page.url()}.`,
-        };
-      }
-      return {
-        ok: true,
-        reason: 'submitted',
-        message: `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}) using the recorded form. Current URL: ${page.url()}`,
-      };
+      return settleSubmission(
+        page,
+        entry,
+        guard,
+        submission,
+        `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}) using the recorded form.`,
+      );
     }
   }
 
@@ -535,19 +610,19 @@ export async function performAutoLogin(page, entry, options = {}) {
     await pwLocator.fill(password);
   }
 
+  try {
+    await beforePasswordSubmit(pwLocator);
+  } catch (err) {
+    await clearPasswordInputs(page).catch(() => {});
+    return { ok: false, reason: 'guard', message: err.message };
+  }
   await submitAndWait(page, pwLocator, plan.hasSubmitButton, submitLocator);
 
-  if (await detectChallenge(page)) {
-    return {
-      ok: false,
-      reason: 'challenge',
-      message: `Credentials submitted for "${entry.name}" (${resolvedUsername || 'no username'}), but a verification/CAPTCHA challenge appeared on ${page.url()}.`,
-    };
-  }
-
-  return {
-    ok: true,
-    reason: 'submitted',
-    message: `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}). Current URL: ${page.url()}`,
-  };
+  return settleSubmission(
+    page,
+    entry,
+    guard,
+    submission,
+    `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}).`,
+  );
 }

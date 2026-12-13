@@ -182,6 +182,7 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 | `set-1password-token` | Store `OP_SERVICE_ACCOUNT_TOKEN` in macOS Keychain |
 | `clear-1password-token` | Remove `OP_SERVICE_ACCOUNT_TOKEN` from macOS Keychain |
 | `save-storage <url>` | Open interactive browser (`playwright codegen`) to pre-save cookies & `localStorage` |
+| `reset-login-guard [<item name or id>]` | Lift the auto-login block for one item or all (`--credentials-file <path>`, default: the CLI default index) |
 
 ### Server Options
 
@@ -271,6 +272,7 @@ await startMcpServer({
 ## Security Notes
 
 - **Login form structure**: saving a manual login records which input holds which value (`mcp_form`, no values) and stores a third or later value such as a company ID as a hidden custom field, so auto-login can fill forms with three or more fields (`<select>`, radio and checkbox inputs are not supported).
+- **Account lock protection**: after one rejected password (the field is still shown after submitting), `browser_auto_login` will not submit that item again until it is edited in the password manager and synced, and every item is limited to 3 submissions per 15 minutes. Blocked items go to manual handoff. The state lives in `playwright-login-guard.json` next to the credential index (no secrets). Limits: a rejection that lands on a page without a password field is not detected, a slow login that keeps the form for more than 8 seconds is counted as rejected (use `reset-login-guard`), and tools that run arbitrary code (`browser_run_code_unsafe`) or a shell can bypass the guard.
 - **Scope isolation**: Keep AI-accessible logins inside a dedicated Bitwarden folder or 1Password vault (e.g., `For Playwright MCP`).
 - **No plaintext passwords on disk**: `sync-1password`, `sync-bitwarden`, and `sync_credentials` save only host/username/itemId metadata (`chmod 600` inside `chmod 700` directory).
 - **In-memory handling & `stdin` piping**: Passwords handled by macOS unlock dialogs or manual-login capture live strictly in memory and are passed to `bw` via environment variable or `stdin` pipe — never through chat logs, disk files, or CLI arguments.

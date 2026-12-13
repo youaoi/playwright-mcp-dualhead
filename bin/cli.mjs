@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { resolveLang } from '../src/i18n.mjs';
+import { loginGuardPath, resetLoginGuard } from '../src/login-guard.mjs';
 import {
   clearOnePasswordTokenInKeychain,
   DEFAULT_OP_VAULT,
@@ -33,6 +34,7 @@ const SUBCOMMANDS = new Set([
   'set-1password-token',
   'clear-1password-token',
   'save-storage',
+  'reset-login-guard',
 ]);
 
 const BOOLEAN_FLAGS = new Set([
@@ -65,6 +67,7 @@ Usage:
   playwright-mcp-dualhead set-1password-token
   playwright-mcp-dualhead clear-1password-token
   playwright-mcp-dualhead save-storage <url> [--storage-state <path>] [--user-agent <ua>] [--no-auto-ua]
+  playwright-mcp-dualhead reset-login-guard [<item name or id>] [--credentials-file <path>]
 
 Server options:
   --storage-state <path>     Load/save browser cookies & localStorage (loads if present, saves on handoff)
@@ -271,6 +274,20 @@ async function main() {
   if (subcommand === 'clear-1password-token') {
     clearOnePasswordTokenInKeychain();
     console.log('Removed OP_SERVICE_ACCOUNT_TOKEN from macOS Keychain.');
+    return;
+  }
+
+  if (subcommand === 'reset-login-guard') {
+    const statePath = loginGuardPath(
+      flags['credentials-file'] ||
+        flags['bitwarden-file'] ||
+        process.env.PLAYWRIGHT_CREDENTIALS_FILE ||
+        process.env.PLAYWRIGHT_BITWARDEN_FILE ||
+        defaultCredentialsPath(),
+    );
+    const cleared = resetLoginGuard(statePath, positional[0]);
+    console.log(`Cleared ${cleared.length} login guard record(s) in ${statePath}.`);
+    for (const name of cleared) console.log(`  - ${name}`);
     return;
   }
 

@@ -183,6 +183,7 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 | `set-1password-token` | `OP_SERVICE_ACCOUNT_TOKEN` を macOS Keychain に保存 |
 | `clear-1password-token` | macOS Keychain の `OP_SERVICE_ACCOUNT_TOKEN` を削除 |
 | `save-storage <url>` | 対話ブラウザ（`playwright codegen`）を開き Cookie / `localStorage` を事前保存 |
+| `reset-login-guard [<項目名または id>]` | 自動ログインの停止を解除（項目指定または全件。`--credentials-file <path>`、省略時は CLI の既定の索引） |
 
 ### サーバーオプション
 
@@ -257,6 +258,7 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 ## セキュリティ設計
 
 - **ログインフォーム構造の保存**: 手動ログインから保存すると、欄の指定（値なし）を `mcp_form`、3 項目目以降（会社ID など）を非表示カスタムフィールドに記録し、次回の自動ログインで使います（`<select>`・ラジオ・チェックボックスは対象外）。
+- **アカウントロック対策**: 送信後もパスワード欄が残ったら拒否とみなし、項目をパスワード管理アプリで修正して同期するまで、`browser_auto_login` は同じ項目を送信しません。成否にかかわらず、送信は 1 項目につき 15 分に 3 回までです。停止中は手動ログインに切り替えます。状態は索引と同じ場所の `playwright-login-guard.json`（秘密情報なし）に保存します。限界: パスワード欄のないページへ移る拒否は検出できません。8 秒を超えてフォームが残る遅いログインは拒否と数えます（`reset-login-guard` で解除）。任意コードを実行するツール（`browser_run_code_unsafe`）やシェルからは回避できます。
 - **権限スコープの分離**: AI に使わせる認証情報は専用の Bitwarden フォルダ／1Password Vault（例: `For Playwright MCP`）に限定することを推奨します。
 - **ディスク上の平文パスワードゼロ**: `sync-1password` / `sync-bitwarden` / `sync_credentials` ではホスト名・ユーザー名・ID のみを `chmod 600`（ディレクトリ `0700`）で保存し、パスワードを書き出しません。
 - **メモリ限定保持 & `stdin` パイプ渡し**: macOS 解錠ダイアログや手動ログイン捕捉で扱うパスワードはメモリ上のみで処理し、`bw` CLI へも環境変数または `stdin` パイプ経由で渡します（チャット・ログ・コマンド引数・ディスクには残しません）。
