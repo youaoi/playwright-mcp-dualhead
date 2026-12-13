@@ -256,6 +256,7 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 
 ## セキュリティ設計
 
+- **ログインフォーム構造の保存**: 手動ログインから保存すると、欄の指定（値なし）を `mcp_form`、3 項目目以降（会社ID など）を非表示カスタムフィールドに記録し、次回の自動ログインで使います（`<select>`・ラジオ・チェックボックスは対象外）。
 - **権限スコープの分離**: AI に使わせる認証情報は専用の Bitwarden フォルダ／1Password Vault（例: `For Playwright MCP`）に限定することを推奨します。
 - **ディスク上の平文パスワードゼロ**: `sync-1password` / `sync-bitwarden` / `sync_credentials` ではホスト名・ユーザー名・ID のみを `chmod 600`（ディレクトリ `0700`）で保存し、パスワードを書き出しません。
 - **メモリ限定保持 & `stdin` パイプ渡し**: macOS 解錠ダイアログや手動ログイン捕捉で扱うパスワードはメモリ上のみで処理し、`bw` CLI へも環境変数または `stdin` パイプ経由で渡します（チャット・ログ・コマンド引数・ディスクには残しません）。

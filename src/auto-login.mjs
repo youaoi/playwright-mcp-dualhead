@@ -40,6 +40,17 @@ export function loadCredentialEntries(filePath) {
 
 export const loadBitwardenEntries = loadCredentialEntries;
 
+export function isLikelyLoginPath(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return /login|signin|sign-in|auth|oauth|sso|session|verify|challenge|checkpoint/i.test(
+      `${u.hostname}${u.pathname}`,
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function isAllowedLoginUrl(rawUrl) {
   try {
     const url = new URL(rawUrl);
@@ -297,11 +308,100 @@ async function submitAndWait(page, triggerLocator, hasSubmitButton, submitLocato
   await page.waitForLoadState('networkidle', { timeout: 1500 }).catch(() => {});
 }
 
+/** Click the submit button belonging to the input, or press Enter. */
+async function submitFrom(page, inputLocator) {
+  const token = `mcp-${Math.random().toString(36).slice(2, 10)}`;
+  const found = await inputLocator.evaluate((input, mark) => {
+    const scope = input.form || document;
+    const buttons = Array.from(
+      scope.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])'),
+    ).filter((el) => {
+      const rect = el.getBoundingClientRect();
+      return !el.disabled && rect.width > 0 && rect.height > 0;
+    });
+    const button =
+      buttons.length > 1
+        ? buttons.find((b) =>
+            /log\s*in|sign\s*in|submit|continue|next|ログイン|サインイン|次へ|進む|送信/i.test(
+              `${b.innerText || ''} ${b.value || ''}`,
+            ),
+          ) || buttons[0]
+        : buttons[0];
+    button?.setAttribute('data-mcp-autologin-submit', mark);
+    return Boolean(button);
+  }, token);
+  await submitAndWait(page, inputLocator, found, page.locator(`[data-mcp-autologin-submit="${token}"]`));
+}
+
+async function visibleRecordedFields(page, fields) {
+  const present = [];
+  for (const field of fields) {
+    const locator = page.locator(field.selector);
+    const one = (await locator.count().catch(() => 0)) === 1;
+    if (one && (await locator.isVisible().catch(() => false))) present.push({ field, locator });
+  }
+  return present;
+}
+
+/**
+ * Fill the fields recorded in `entry.form`, over up to three screens.
+ * Returns true once the password was submitted; false leaves the rest to the
+ * heuristic flow. Passwords only ever go into type=password inputs.
+ */
+async function loginWithRecordedForm(page, form, getValue) {
+  const done = new Set();
+  for (let step = 0; step < 3; step += 1) {
+    const present = (await visibleRecordedFields(page, form.fields)).filter(
+      ({ field }) => !done.has(field.selector),
+    );
+    if (present.length === 0) return false;
+
+    // A first screen with the password but not the recorded ID means the page
+    // changed; let the heuristic flow handle it.
+    const roles = new Set(present.map(({ field }) => field.role));
+    if (step === 0 && roles.has('password') && !roles.has('username')) {
+      if (form.fields.some((f) => f.role === 'username')) return false;
+    }
+
+    let last = null;
+    let passwordFilled = false;
+    for (const { field, locator } of present) {
+      const secret = field.role === 'password' || field.secret;
+      if (secret && (await locator.getAttribute('type').catch(() => null)) !== 'password') return false;
+      const value = await getValue(field);
+      if (!value) return false;
+      if ((await locator.inputValue().catch(() => '')) !== value) {
+        const filled = await locator
+          .fill(value, { timeout: 5000 })
+          .then(() => true)
+          .catch(() => false);
+        if (!filled) return false;
+      }
+      done.add(field.selector);
+      last = locator;
+      if (field.role === 'password') passwordFilled = true;
+    }
+
+    await submitFrom(page, last);
+    if (passwordFilled) return true;
+
+    const next = form.fields.find((f) => f.role === 'password');
+    if (next) {
+      await page
+        .locator(next.selector)
+        .first()
+        .waitFor({ state: 'visible', timeout: 4000 })
+        .catch(() => {});
+    }
+  }
+  return false;
+}
+
 /**
  * Execute 1-step or 2-step login on page using entry, fetching password lazily via resolvePassword if needed.
  */
 export async function performAutoLogin(page, entry, options = {}) {
-  const { resolvePassword, resolveUsername } = options;
+  const { resolvePassword, resolveUsername, resolveFields } = options;
   const resolvedUsername = entry.username || (resolveUsername ? await resolveUsername(entry) : '');
   if (await detectChallenge(page)) {
     return {
@@ -309,6 +409,48 @@ export async function performAutoLogin(page, entry, options = {}) {
       reason: 'challenge',
       message: `Human verification / CAPTCHA challenge detected on ${page.url()}.`,
     };
+  }
+
+  const fetchPassword = async () => entry.password || (resolvePassword ? resolvePassword(entry) : '');
+
+  if (entry.form?.fields?.length && (await visibleRecordedFields(page, entry.form.fields)).length > 0) {
+    let extras = null;
+    let password = null;
+    let submitted = false;
+    try {
+      submitted = await loginWithRecordedForm(page, entry.form, async (field) => {
+        if (field.role === 'username') return resolvedUsername;
+        if (field.role === 'password') {
+          password ??= await fetchPassword();
+          rememberPassword(password);
+          return password;
+        }
+        extras ??= resolveFields ? await resolveFields(entry) : {};
+        const value = Object.hasOwn(extras, field.name) ? String(extras[field.name]) : '';
+        rememberPassword(value);
+        return value;
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err?.code === 'MANUAL_HANDOFF' ? 'manual_handoff' : 'credential_fetch_failed',
+        message: err.message,
+      };
+    }
+    if (submitted) {
+      if (await detectChallenge(page)) {
+        return {
+          ok: false,
+          reason: 'challenge',
+          message: `Credentials submitted for "${entry.name}", but a verification/CAPTCHA challenge appeared on ${page.url()}.`,
+        };
+      }
+      return {
+        ok: true,
+        reason: 'submitted',
+        message: `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}) using the recorded form. Current URL: ${page.url()}`,
+      };
+    }
   }
 
   let plan = await inspectLoginForm(page);

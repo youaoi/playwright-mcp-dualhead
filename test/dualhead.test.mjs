@@ -15,7 +15,7 @@ import {
   selectCredentialEntry,
 } from '../src/auto-login.mjs';
 import {
-  buildOverlayInitScript,
+  addHandoffScripts,
   captureLiveState,
   isLoginComplete,
   clampWaitTimeoutSeconds,
@@ -32,6 +32,7 @@ import {
   startRemoteHandoff,
 } from '../src/remote-handoff.mjs';
 import { redactText, redactToolResult, watchPassword } from '../src/redact.mjs';
+import { hasConflictingExtra, mergeItemFields, planCustomFields } from '../src/login-form.mjs';
 import {
   encodeRfc2047Header,
   extractTryCloudflareUrl,
@@ -48,6 +49,7 @@ import {
 } from '../src/credential-capture.mjs';
 import {
   applyBitwardenUpdatePayload,
+  saveCredentialToBitwardenAsync,
   buildBitwardenCreatePayload,
   buildBitwardenIndexEntries,
   ensureBitwardenSessionOnStartup,
@@ -1283,7 +1285,7 @@ test('capture reads the password field, even after a show-password toggle', asyn
         body: '<form><input type="email"><input type="password" id="pw"></form>',
       }),
     );
-    await context.addInitScript(buildOverlayInitScript(), { initialMsg: 'x', buttonLabel: 'x' });
+    await addHandoffScripts(context, { initialMsg: 'x', buttonLabel: 'x' });
     const reports = [];
     await context.exposeBinding('__mcpReportCapturedCredential', (_source, payload) => reports.push(payload));
     const page = await context.newPage();
@@ -1369,4 +1371,220 @@ test('tool results never carry password field values', async () => {
   } finally {
     await browser.close();
   }
+});
+
+/** A stand-in `bw` CLI that keeps items in a JSON file. */
+function installFakeBw(items) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-bw-'));
+  const statePath = path.join(dir, 'items.json');
+  fs.writeFileSync(statePath, JSON.stringify(items));
+  const bin = path.join(dir, 'bw');
+  fs.writeFileSync(
+    bin,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const [cmd, what, id] = process.argv.slice(2);
+const load = () => JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+const save = (v) => fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(v));
+const stdin = () => JSON.parse(Buffer.from(fs.readFileSync(0, 'utf8'), 'base64').toString('utf8'));
+const out = (v) => process.stdout.write(typeof v === 'string' ? v : JSON.stringify(v));
+if (cmd === '--version') out('1.0.0');
+else if (cmd === 'status') out({ status: 'unlocked' });
+else if (cmd === 'sync') out('ok');
+else if (cmd === 'list') out([{ id: 'f1', name: 'For Playwright MCP' }]);
+else if (cmd === 'get') out(load().find((i) => i.id === id));
+else if (cmd === 'create') { const all = load(); const item = { ...stdin(), id: 'new-' + all.length }; save([...all, item]); out(item); }
+else if (cmd === 'edit') { const item = { ...stdin(), id }; save(load().map((i) => (i.id === id ? item : i))); out(item); }
+`,
+    { mode: 0o755 },
+  );
+  const previous = { BW_BIN: process.env.BW_BIN, BW_SESSION: process.env.BW_SESSION };
+  process.env.BW_BIN = bin;
+  process.env.BW_SESSION = 'fake-session';
+  return {
+    items: () => JSON.parse(fs.readFileSync(statePath, 'utf8')),
+    restore: () => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+const SHOW_SUBMITTED =
+  'onsubmit="event.preventDefault(); document.title = [...new FormData(this).values()].join(String.fromCharCode(124))"';
+const THREE_FIELDS = `<form ${SHOW_SUBMITTED}>
+  <label>会社ID <input name="company"></label>
+  <label>ユーザーID <input name="userId"></label>
+  <label>パスワード <input type="password" name="password"></label>
+  <button type="submit">ログイン</button></form>`;
+
+async function withSite(pages, run) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext();
+    await context.route('**/*', (route) =>
+      route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: pages[new URL(route.request().url()).pathname] || '<p>ok</p>',
+      }),
+    );
+    await run(await context.newPage());
+  } finally {
+    await browser.close();
+  }
+}
+
+test('a three-field form is saved with its structure and filled again', async () => {
+  const bw = installFakeBw([]);
+  try {
+    await withSite({ '/login': THREE_FIELDS }, async (page) => {
+      await page.goto('https://corp.example/login');
+      await page.fill('[name="company"]', 'acme-corp');
+      await page.fill('[name="userId"]', 'taro');
+      await page.fill('[name="password"]', 'secret-pw-1');
+      const store = new CapturedCredentialStore();
+      store.record(await readLoginInputsFromPage(page));
+      assert.deepEqual(store.getOfferSummary([]).labels, ['会社ID', 'ユーザーID', 'パスワード']);
+      await saveCredentialToBitwardenAsync({ ...store.peekRaw(), interactiveUnlock: false, notify: false });
+
+      const [item] = bw.items();
+      assert.equal(item.login.username, 'taro');
+      assert.equal(item.login.password, 'secret-pw-1');
+      assert.deepEqual(item.fields.map((f) => [f.name, f.type]), [['会社ID', 1], ['mcp_form', 0]]);
+      assert.doesNotMatch(item.fields[1].value, /acme-corp|secret-pw-1|taro/);
+
+      const [entry] = buildBitwardenIndexEntries([item]);
+      assert.equal(entry.form.fields.length, 3);
+      assert.doesNotMatch(JSON.stringify(entry), /acme-corp|secret-pw-1/);
+
+      await page.goto('https://corp.example/login');
+      const outcome = await performAutoLogin(page, entry, {
+        resolvePassword: async () => item.login.password,
+        resolveFields: async () => ({ 会社ID: 'acme-corp' }),
+      });
+      assert.equal(outcome.ok, true);
+      assert.equal(await page.title(), 'acme-corp|taro|secret-pw-1');
+    });
+  } finally {
+    bw.restore();
+  }
+});
+
+test('a two-screen login keeps the fields of the first screen', async () => {
+  const first = `<form action="/signin/password">
+    <label>会社ID <input name="company"></label><label>メール <input type="email" name="mail"></label>
+    <button type="submit">次へ</button></form>`;
+  const second = `<form ${SHOW_SUBMITTED}><input type="password" name="password"><button type="submit">ログイン</button></form>`;
+  await withSite({ '/signin': first, '/signin/password': second }, async (page) => {
+    const store = new CapturedCredentialStore();
+    await page.goto('https://two.example/signin');
+    await page.fill('[name="company"]', 'acme-corp');
+    await page.fill('[name="mail"]', 'taro@example.com');
+    assert.equal(store.record(await readLoginInputsFromPage(page)), false);
+    await page.goto('https://two.example/signin/password');
+    await page.fill('[name="password"]', 'secret-pw-2');
+    assert.equal(store.record(await readLoginInputsFromPage(page)), true);
+
+    const raw = store.peekRaw();
+    assert.equal(raw.username, 'taro@example.com');
+    const { form } = planCustomFields(raw.fields, raw.path);
+    assert.deepEqual(form.fields.map((f) => f.role).sort(), ['extra', 'password', 'username']);
+
+    await page.goto('https://two.example/signin');
+    const outcome = await performAutoLogin(
+      page,
+      { name: 'two', username: raw.username, form },
+      { resolvePassword: async () => 'secret-pw-2', resolveFields: async () => ({ 会社ID: 'acme-corp' }) },
+    );
+    assert.equal(outcome.ok, true);
+    assert.equal(await page.title(), 'secret-pw-2');
+    assert.match(page.url(), /signin\/password\?company=acme-corp&mail=taro%40example\.com/);
+  });
+});
+
+test('saving never overwrites another company account and keeps user fields', async () => {
+  const existing = {
+    id: 'a',
+    type: 1,
+    name: 'Corp A',
+    login: { username: 'taro', password: 'old-a', uris: [{ uri: 'https://corp.example' }] },
+    fields: [
+      { name: '会社ID', value: 'company-a', type: 1 },
+      { name: 'memo', value: 'mine', type: 0 },
+    ],
+  };
+  const bw = installFakeBw([existing]);
+  const save = (company, password) =>
+    saveCredentialToBitwardenAsync({
+      url: 'https://corp.example/login',
+      username: 'taro',
+      password,
+      existingItemId: 'a',
+      candidateItemIds: ['a'],
+      fields: [{ role: 'extra', label: '会社ID', selector: 'input[name="company"]', value: company }],
+      interactiveUnlock: false,
+      notify: false,
+    });
+  try {
+    assert.equal((await save('company-b', 'pw-b')).action, 'created');
+    assert.equal(bw.items()[0].login.password, 'old-a');
+    assert.equal((await save('company-a', 'new-a')).action, 'updated');
+    const updated = bw.items()[0];
+    assert.equal(updated.login.password, 'new-a');
+    assert.equal(updated.fields.find((f) => f.name === 'memo').value, 'mine');
+  } finally {
+    bw.restore();
+  }
+});
+
+test('a recorded form never puts the password into a non-password input', async () => {
+  await withSite({ '/login': '<input name="q"><input type="password" name="password">' }, async (page) => {
+    await page.goto('https://corp.example/login');
+    const form = { fields: [{ role: 'password', selector: 'input[name="q"]' }] };
+    await performAutoLogin(page, { name: 'x', form }, { resolvePassword: async () => 'secret-pw-3' });
+    assert.equal(await page.inputValue('[name="q"]'), '');
+  });
+});
+
+test('overwrite is refused unless the identifiers are known to match', () => {
+  const company = [{ name: '会社ID', value: 'b', secret: false }];
+  assert.equal(hasConflictingExtra({ fields: [] }, company), true);
+  const saved = {
+    fields: [
+      { name: '会社ID', value: 'a', type: 1 },
+      { name: 'mcp_form', value: JSON.stringify({ fields: [{ role: 'extra', selector: 'x', name: '会社ID' }] }) },
+    ],
+  };
+  assert.equal(hasConflictingExtra(saved, []), true);
+  assert.equal(hasConflictingExtra(saved, [{ name: '会社ID', value: 'a' }]), false);
+  assert.equal(hasConflictingExtra({ fields: [] }, []), false);
+});
+
+test('saving never replaces a custom field the user created', () => {
+  const fields = mergeItemFields([{ name: 'PIN', value: 'mine', type: 0 }], {
+    customFields: [{ name: 'PIN', value: 'captured', secret: true }],
+    form: { v: 1, path: '/', fields: [{ role: 'extra', selector: 'x', name: 'PIN', secret: true }] },
+  });
+  assert.equal(fields[0].value, 'mine');
+  assert.deepEqual([fields[1].name, fields[1].value], ['PIN 2', 'captured']);
+  assert.equal(JSON.parse(fields[2].value).fields[0].name, 'PIN 2');
+});
+
+test('screens swapped under one URL keep their fields; other pages do not leak in', () => {
+  const store = new CapturedCredentialStore();
+  const field = (role, name, extra = {}) => ({ role, selector: `input[name="${name}"]`, label: name, ...extra });
+  store.record({ url: 'https://a.example/profile', fields: [field('extra', 'address', { value: 'x' })] });
+  store.record({
+    url: 'https://a.example/signin',
+    username: 'taro',
+    fields: [field('extra', 'company', { value: 'acme' }), field('username', 'user')],
+  });
+  store.record({ url: 'https://a.example/signin', password: 'pw-123456', fields: [field('password', 'pw')] });
+  assert.deepEqual(
+    store.peekRaw().fields.map((f) => f.label),
+    ['company', 'user', 'pw'],
+  );
 });

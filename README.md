@@ -270,6 +270,7 @@ await startMcpServer({
 
 ## Security Notes
 
+- **Login form structure**: saving a manual login records which input holds which value (`mcp_form`, no values) and stores a third or later value such as a company ID as a hidden custom field, so auto-login can fill forms with three or more fields (`<select>`, radio and checkbox inputs are not supported).
 - **Scope isolation**: Keep AI-accessible logins inside a dedicated Bitwarden folder or 1Password vault (e.g., `For Playwright MCP`).
 - **No plaintext passwords on disk**: `sync-1password`, `sync-bitwarden`, and `sync_credentials` save only host/username/itemId metadata (`chmod 600` inside `chmod 700` directory).
 - **In-memory handling & `stdin` piping**: Passwords handled by macOS unlock dialogs or manual-login capture live strictly in memory and are passed to `bw` via environment variable or `stdin` pipe — never through chat logs, disk files, or CLI arguments.

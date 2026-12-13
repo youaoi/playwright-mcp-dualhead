@@ -4,6 +4,8 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { isAllowedLoginUrl } from './auto-login.mjs';
 import { CapturedCredentialStore } from './credential-capture.mjs';
+import { isLikelyLoginPath } from './auto-login.mjs';
+import { collectLoginFields } from './login-form.mjs';
 import { watchPassword } from './redact.mjs';
 import { getMessages } from './i18n.mjs';
 
@@ -173,17 +175,6 @@ export function sendDesktopNotification(title, message, { enabled = true, platfo
   });
 }
 
-export function isLikelyLoginPath(rawUrl) {
-  try {
-    const u = new URL(rawUrl);
-    return /login|signin|sign-in|auth|oauth|sso|session|verify|challenge|checkpoint/i.test(
-      `${u.hostname}${u.pathname}`,
-    );
-  } catch {
-    return false;
-  }
-}
-
 /**
  * True once the page has moved past the login screen. Saving is only offered
  * then, so a password that was never accepted is not stored.
@@ -208,7 +199,15 @@ export async function isLoginComplete(page) {
   return result === true;
 }
 
-export function buildOverlayInitScript() {
+export { isLikelyLoginPath };
+
+/** Install the field reader and the handoff banner into a context. */
+export async function addHandoffScripts(context, bannerOptions) {
+  await context.addInitScript({ content: `window.__mcpCollectLoginFields = ${collectLoginFields.toString()};` });
+  await context.addInitScript(buildOverlayInitScript(), bannerOptions);
+}
+
+function buildOverlayInitScript() {
   return ({ initialMsg, buttonLabel, buttonSaving, saveBwCreateBtn, saveBwOverwriteBtn, saveBwSavingBtn }) => {
     const HOST_ID = '__mcp_dualhead_banner__';
     let currentStatus = 'pending';
@@ -216,25 +215,6 @@ export function buildOverlayInitScript() {
     let currentOffer = { visible: false };
     let activityReported = false;
     let lastReportedKey = '';
-
-    const otpRe =
-      /(^|[^a-z0-9])(otp|totp|2fa|mfa|one[-_\s]?time|auth[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|sms[-_\s]?code)(?=$|[^a-z0-9])/i;
-
-    const isVisibleInput = (el) => {
-      if (!el || el.disabled) return false;
-      const st = window.getComputedStyle(el);
-      const r = el.getBoundingClientRect();
-      return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-    };
-
-    const metaOf = (el) =>
-      `${el.getAttribute('name') || ''} ${el.getAttribute('id') || ''} ${el.getAttribute('placeholder') || ''} ${el.getAttribute('aria-label') || ''}`;
-
-    const isOtpInput = (el) => {
-      const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
-      if (ac.includes('one-time-code')) return true;
-      return otpRe.test(metaOf(el));
-    };
 
     // Remember password inputs so a "show password" toggle (type=text) is still read.
     const markPasswordInputs = () => {
@@ -244,48 +224,12 @@ export function buildOverlayInitScript() {
     const reportCapturedInputs = () => {
       if (typeof window.__mcpReportCapturedCredential !== 'function') return;
       try {
-        const pwInputs = Array.from(document.querySelectorAll('input')).filter(
-          (el) => (el.type === 'password' || el.__mcpWasPassword) && isVisibleInput(el) && !isOtpInput(el),
-        );
-        const filledPw = pwInputs.find((el) => el.value && el.value.length > 0) || null;
-        const scope = filledPw?.form || pwInputs[0]?.form || document;
-        const userSelectors = [
-          'input[autocomplete="username"]',
-          'input[autocomplete="email"]',
-          'input[type="email"]',
-          'input[type="text"]',
-          'input:not([type])',
-        ];
-        const candidates = [];
-        for (const sel of userSelectors) {
-          for (const el of scope.querySelectorAll(sel)) {
-            if (!candidates.includes(el) && !el.__mcpWasPassword && isVisibleInput(el) && !isOtpInput(el) && el.value && el.value.trim()) {
-              candidates.push(el);
-            }
-          }
-        }
-        const userHintRe = /(mail|email|user|login|account|id)/i;
-        const pickedUser =
-          candidates.find(
-            (el) => el.type === 'email' || /username|email/i.test(el.getAttribute('autocomplete') || ''),
-          ) ||
-          candidates.find((el) => userHintRe.test(metaOf(el))) ||
-          (filledPw ? candidates[0] : null);
-
-        const username = pickedUser ? pickedUser.value.trim() : '';
-        const password = filledPw ? filledPw.value : '';
-        if (!username && !password) return;
-        const key = `${window.location.href}\0${username}\0${password}`;
+        const payload = window.__mcpCollectLoginFields?.();
+        if (!payload) return;
+        const key = JSON.stringify(payload);
         if (key === lastReportedKey) return;
         lastReportedKey = key;
-        void window
-          .__mcpReportCapturedCredential({
-            url: window.location.href,
-            title: document.title || '',
-            username,
-            password,
-          })
-          .catch(() => {});
+        void window.__mcpReportCapturedCredential(payload).catch(() => {});
       } catch {
         // ignore DOM read errors
       }
@@ -474,7 +418,7 @@ export async function openHandoffWindow({
     viewport,
   });
 
-  await context.addInitScript(buildOverlayInitScript(), {
+  await addHandoffScripts(context, {
     initialMsg: bannerMessage,
     buttonLabel: msg.buttonLabel,
     buttonSaving: msg.buttonSaving,
@@ -504,7 +448,7 @@ export async function openHandoffWindow({
       summary.mode === 'overwrite'
         ? msg.saveBwOverwriteHint(summary.existingName || summary.host)
         : msg.saveBwCreateHint(summary.host);
-    return { ...summary, hint };
+    return { ...summary, hint: [hint, summary.labels.join('・')].filter(Boolean).join(' / ') };
   };
 
   const pushOfferToPage = async (targetPage) => {
@@ -573,6 +517,8 @@ export async function openHandoffWindow({
             username: raw.username,
             password: raw.password,
             existingItemId: offer.mode === 'overwrite' ? offer.existingItemId : null,
+            candidateItemIds: offer.mode === 'overwrite' ? offer.candidateItemIds : [],
+            fields: raw.fields,
           });
           bitwardenSave = { ok: true, ...saved };
         } catch (err) {

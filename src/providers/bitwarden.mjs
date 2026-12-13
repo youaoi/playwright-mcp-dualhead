@@ -4,6 +4,13 @@ import {
   clampWaitTimeoutSeconds,
   sendDesktopNotification,
 } from '../handoff.mjs';
+import {
+  FORM_FIELD_NAME,
+  hasConflictingExtra,
+  mergeItemFields,
+  parseFormMeta,
+  planCustomFields,
+} from '../login-form.mjs';
 import { getMessages } from '../i18n.mjs';
 import {
   DEFAULT_CREDENTIAL_SCOPE,
@@ -123,7 +130,11 @@ export function buildBitwardenIndexEntries(items) {
 
     if (hosts.length === 0) continue;
 
+    // Structure only: the values stay in Bitwarden and are fetched at login time.
+    const form = parseFormMeta((item.fields ?? []).find((f) => f?.name === FORM_FIELD_NAME)?.value);
+
     entries.push({
+      ...(form ? { form } : {}),
       provider: 'bitwarden',
       itemId: item.id || null,
       secretPrefix: prefix,
@@ -174,7 +185,7 @@ export function buildSecretsFromItems(items) {
       if (!field?.name || field.value === undefined || field.value === null || field.value === '') {
         continue;
       }
-      if (field.name.trim().toUpperCase() === 'MCP_KEY') continue;
+      if (field.name.trim().toUpperCase() === 'MCP_KEY' || field.name === FORM_FIELD_NAME) continue;
       if (field.type !== 0 && field.type !== 1) continue;
       const fieldSuffix = normalizeEnvIdentifier(field.name, 'FIELD');
       candidates.push([`${prefix}_${fieldSuffix}`, field.value]);
@@ -620,7 +631,15 @@ export function isBitwardenCliAvailable() {
   return Boolean(findCliBinary('BW_BIN', 'bw'));
 }
 
-export function buildBitwardenCreatePayload({ folderId = null, name, uri, username = '', password }) {
+export function buildBitwardenCreatePayload({
+  folderId = null,
+  name,
+  uri,
+  username = '',
+  password,
+  customFields = [],
+  form = null,
+}) {
   return {
     type: 1,
     folderId,
@@ -628,7 +647,7 @@ export function buildBitwardenCreatePayload({ folderId = null, name, uri, userna
     favorite: false,
     reprompt: 0,
     notes: null,
-    fields: [],
+    fields: mergeItemFields([], { customFields, form }),
     login: {
       uris: uri ? [{ match: null, uri: String(uri) }] : [],
       username: String(username || ''),
@@ -638,7 +657,10 @@ export function buildBitwardenCreatePayload({ folderId = null, name, uri, userna
   };
 }
 
-export function applyBitwardenUpdatePayload(existingItem, { uri, username = '', password }) {
+export function applyBitwardenUpdatePayload(
+  existingItem,
+  { uri, username = '', password, customFields = [], form = null },
+) {
   const updated = structuredClone(existingItem);
   if (!updated.login || typeof updated.login !== 'object') {
     updated.login = { uris: [], username: '', password: '', totp: null };
@@ -656,6 +678,9 @@ export function applyBitwardenUpdatePayload(existingItem, { uri, username = '', 
     }
   }
   updated.login.uris = uris;
+  if (customFields.length > 0 || form) {
+    updated.fields = mergeItemFields(updated.fields, { customFields, form });
+  }
   return updated;
 }
 
@@ -694,6 +719,8 @@ export async function saveCredentialToBitwardenAsync({
   username = '',
   password,
   existingItemId = null,
+  candidateItemIds = [],
+  fields = [],
   folderName,
   jsonOutPath,
   lang = 'en',
@@ -733,15 +760,32 @@ export async function saveCredentialToBitwardenAsync({
   let action = 'created';
   let savedItem;
 
-  if (existingItemId) {
-    const existingRaw = await runCliAsync(bwBin, ['get', 'item', existingItemId], { env, timeout: 30000 });
-    const existingItem = JSON.parse(existingRaw);
+  const { customFields, form } = planCustomFields(fields, parsedUrl.pathname);
+
+  // Overwrite only an item whose identifiers (e.g. company ID) agree.
+  let targetId = null;
+  let existingItem = null;
+  for (const id of existingItemId ? [...new Set([existingItemId, ...candidateItemIds])] : []) {
+    // A deleted or stale candidate must not abort the save.
+    const item = await runCliAsync(bwBin, ['get', 'item', id], { env, timeout: 30000 })
+      .then((raw) => JSON.parse(raw))
+      .catch(() => null);
+    if (item && !hasConflictingExtra(item, customFields)) {
+      targetId = id;
+      existingItem = item;
+      break;
+    }
+  }
+
+  if (targetId) {
     const updatedPayload = applyBitwardenUpdatePayload(existingItem, {
       uri: originUri,
       username,
       password,
+      customFields,
+      form,
     });
-    const editedRaw = await runCliAsync(bwBin, ['edit', 'item', existingItemId], {
+    const editedRaw = await runCliAsync(bwBin, ['edit', 'item', targetId], {
       env,
       input: encodeBwPayload(updatedPayload),
       timeout: 30000,
@@ -756,6 +800,8 @@ export async function saveCredentialToBitwardenAsync({
       uri: originUri,
       username,
       password,
+      customFields,
+      form,
     });
     const createdRaw = await runCliAsync(bwBin, ['create', 'item'], {
       env,
@@ -782,7 +828,7 @@ export async function saveCredentialToBitwardenAsync({
 
   return {
     action,
-    itemId: savedItem?.id || existingItemId || null,
+    itemId: savedItem?.id || targetId || null,
     name: savedItem?.name || displayName,
     host: parsedUrl.hostname.toLowerCase(),
     folderName: targetFolder,
@@ -818,6 +864,26 @@ export async function fetchBitwardenPassword(entry, context = {}) {
     throw new Error(`Bitwarden item "${entry?.name || lookup}" has no password.`);
   }
   return password;
+}
+
+/** Fetch the custom field values of one item (only when a recorded form needs them). */
+export async function fetchBitwardenCustomFields(entry, context = {}) {
+  const lookup = entry?.itemId || entry?.name;
+  const { lang = 'en', notify = true, interactiveUnlock = true, timeoutSeconds } = context;
+  const bwBin = findBwBinary();
+  const env = await ensureBitwardenEnvAsync({
+    bwBin,
+    itemLabel: entry?.name || lookup,
+    lang,
+    notify,
+    interactiveUnlock,
+    allowManualHandoff: true,
+    timeoutSeconds,
+  });
+  const item = JSON.parse(await runCliAsync(bwBin, ['get', 'item', lookup], { env, timeout: 30000 }));
+  return Object.fromEntries(
+    (item.fields ?? []).filter((f) => f?.name && f.value).map((f) => [f.name, String(f.value)]),
+  );
 }
 
 export function unlockBitwardenToKeychain({ saveToKeychain = true } = {}) {

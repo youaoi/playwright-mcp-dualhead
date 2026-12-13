@@ -25,6 +25,7 @@ import { ensureBitwardenSessionOnStartup } from './providers/bitwarden.mjs';
 import {
   isBitwardenCliAvailable,
   resolveEntryPassword,
+  resolveEntryFields,
   resolveEntryUsername,
   saveCredentialToBitwardenAsync,
   syncCredentialsIndex,
@@ -846,6 +847,7 @@ async function createDualheadRuntime(options = {}) {
           outcome = await performAutoLogin(page, selection.entry, {
             resolvePassword: (entry) => resolveEntryPassword(entry, providerContext),
             resolveUsername: (entry) => resolveEntryUsername(entry, providerContext),
+            resolveFields: (entry) => resolveEntryFields(entry, providerContext),
           });
         } catch (err) {
           outcome = { ok: false, reason: 'error', message: `Auto-login failed: ${err.message}` };

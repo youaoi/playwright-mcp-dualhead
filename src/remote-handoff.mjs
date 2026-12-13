@@ -614,7 +614,7 @@ export async function startRemoteHandoff({
       summary.mode === 'overwrite'
         ? msg.saveBwOverwriteHint(summary.existingName || summary.host)
         : msg.saveBwCreateHint(summary.host);
-    return { ...summary, hint };
+    return { ...summary, hint: [hint, summary.labels.join('・')].filter(Boolean).join(' / ') };
   };
 
   const captureCredentialsIfEnabled = async () => {
@@ -829,6 +829,8 @@ export async function startRemoteHandoff({
             username: raw.username,
             password: raw.password,
             existingItemId: offer.mode === 'overwrite' ? offer.existingItemId : null,
+            candidateItemIds: offer.mode === 'overwrite' ? offer.candidateItemIds : [],
+            fields: raw.fields,
           });
           bitwardenSave = { ok: true, ...saved };
         } catch (err) {
