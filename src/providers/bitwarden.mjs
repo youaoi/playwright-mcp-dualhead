@@ -727,6 +727,8 @@ export async function saveCredentialToBitwardenAsync({
   notify = true,
   interactiveUnlock = true,
   timeoutSeconds,
+  dryRun = false,
+  requireTarget = false,
 } = {}) {
   if (!password) {
     throw new Error('Cannot save to Bitwarden: password is empty.');
@@ -775,6 +777,23 @@ export async function saveCredentialToBitwardenAsync({
       existingItem = item;
       break;
     }
+  }
+
+  if (requireTarget && !targetId) {
+    throw new Error('The item shown for overwriting could not be read or has changed. Nothing was saved.');
+  }
+
+  // What the handoff screen shows before anything is written.
+  if (dryRun) {
+    return {
+      action: targetId ? 'updated' : 'created',
+      targetId,
+      itemName: targetId ? existingItem.name : displayName,
+      folder: targetId ? null : targetFolder,
+      uri: originUri,
+      username: username || existingItem?.login?.username || '',
+      customFields,
+    };
   }
 
   if (targetId) {
@@ -868,6 +887,11 @@ export async function fetchBitwardenPassword(entry, context = {}) {
 
 /** Fetch the custom field values of one item (only when a recorded form needs them). */
 export async function fetchBitwardenCustomFields(entry, context = {}) {
+  return (await fetchBitwardenFieldInfo(entry, context)).values;
+}
+
+/** Custom field values, plus the names of those Bitwarden shows in clear text. */
+export async function fetchBitwardenFieldInfo(entry, context = {}) {
   const lookup = entry?.itemId || entry?.name;
   const { lang = 'en', notify = true, interactiveUnlock = true, timeoutSeconds } = context;
   const bwBin = findBwBinary();
@@ -881,9 +905,11 @@ export async function fetchBitwardenCustomFields(entry, context = {}) {
     timeoutSeconds,
   });
   const item = JSON.parse(await runCliAsync(bwBin, ['get', 'item', lookup], { env, timeout: 30000 }));
-  return Object.fromEntries(
-    (item.fields ?? []).filter((f) => f?.name && f.value).map((f) => [f.name, String(f.value)]),
-  );
+  const fields = (item.fields ?? []).filter((f) => f?.name && f.value);
+  return {
+    values: Object.fromEntries(fields.map((f) => [f.name, String(f.value)])),
+    plain: fields.filter((f) => f.type === 0).map((f) => f.name),
+  };
 }
 
 export function unlockBitwardenToKeychain({ saveToKeychain = true } = {}) {

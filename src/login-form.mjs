@@ -84,6 +84,12 @@ export function collectLoginFields() {
     (el) => !isPassword(el) && ['text', 'email', 'tel', 'number', 'url'].includes(el.type) && usable(el),
   );
 
+  const isConfirm = (el) => /confirm|re[-_ ]?enter|re[-_ ]?type|repeat|again|mail[-_]?2(?![a-z0-9])|確認|再入力|もう一度/i.test(`${metaOf(el)} ${labelOf(el)}`);
+  // "Type it again" inputs repeat a value that is already recorded.
+  const own = texts.filter(
+    (el) => !(isConfirm(el) && texts.some((other) => other !== el && !isConfirm(other) && other.value.trim() === el.value.trim())),
+  );
+
   const userScore = (el) => {
     const hint = `${metaOf(el)} ${labelOf(el)}`;
     if (/username|email/.test(autocompleteOf(el))) return 100;
@@ -96,14 +102,14 @@ export function collectLoginFields() {
   };
   // Ties go to the later input, which is the one closest to the password.
   let userInput = null;
-  for (const el of texts) {
+  for (const el of own) {
     if (!userInput || userScore(el) >= userScore(userInput)) userInput = el;
   }
   if (userInput && !passwordInput && userScore(userInput) < 30) userInput = null;
 
   const describe = (el, role) => ({ role, selector: selectorOf(el), label: labelOf(el) });
   const fields = [];
-  for (const el of texts) {
+  for (const el of own) {
     fields.push(
       el === userInput ? describe(el, 'username') : { ...describe(el, 'extra'), value: el.value.trim(), secret: false },
     );

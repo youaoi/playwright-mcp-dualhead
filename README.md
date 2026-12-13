@@ -190,6 +190,7 @@ npx playwright-mcp-dualhead save-storage https://example.com \
 | --- | --- |
 | `--storage-state <path>` | Load/save browser cookies & `localStorage` (`chmod 600`) |
 | `--credentials-file <path>` | Enable `browser_auto_login` and `sync_credentials` using password-free credential index JSON |
+| `--allow-unsafe-code` | Expose `browser_run_code_unsafe` (runs arbitrary code on this machine). Off by default; also `PLAYWRIGHT_ALLOW_UNSAFE_CODE=1` |
 | `--bitwarden-file <path>` | Legacy alias for `--credentials-file` |
 | `--bitwarden-folder <name>` | Default Bitwarden folder for `sync_credentials` and manual-login Bitwarden save |
 | `--1password-vault <name>` | Default 1Password vault for `sync_credentials` |
@@ -272,7 +273,8 @@ await startMcpServer({
 ## Security Notes
 
 - **Login form structure**: saving a manual login records which input holds which value (`mcp_form`, no values) and stores a third or later value such as a company ID as a hidden custom field, so auto-login can fill forms with three or more fields (`<select>`, radio and checkbox inputs are not supported).
-- **Account lock protection**: after one rejected password (the field is still shown after submitting), `browser_auto_login` will not submit that item again until it is edited in the password manager and synced, and every item is limited to 3 submissions per 15 minutes. Blocked items go to manual handoff. The state lives in `playwright-login-guard.json` next to the credential index (no secrets). Limits: a rejection that lands on a page without a password field is not detected, a slow login that keeps the form for more than 8 seconds is counted as rejected (use `reset-login-guard`), and tools that run arbitrary code (`browser_run_code_unsafe`) or a shell can bypass the guard.
+- **Account lock protection**: after one rejected password (the field is still shown after submitting), `browser_auto_login` will not submit that item again until it is edited in the password manager and synced, and every item is limited to 3 submissions per 15 minutes. Blocked items go to manual handoff. The state lives in `playwright-login-guard.json` next to the credential index (no secrets). Limits: a rejection that lands on a page without a password field is not detected, a slow login that keeps the form for more than 8 seconds is counted as rejected (use `reset-login-guard`), and a shell, or `browser_run_code_unsafe` when enabled, can bypass the guard.
+- **Risky work goes to the human**: `browser_run_code_unsafe` is hidden and refused unless enabled. "Type it again" inputs are filled by name; when the inputs cannot be matched, `browser_auto_login` types nothing and asks the calling model which saved value goes where (values are never sent to it). `report_login_failure` lets the model stop an item when the page shows an error; it cannot lift a block. Saving a manual login first shows what will be written, in a separate window (local) or panel (remote).
 - **Scope isolation**: Keep AI-accessible logins inside a dedicated Bitwarden folder or 1Password vault (e.g., `For Playwright MCP`).
 - **No plaintext passwords on disk**: `sync-1password`, `sync-bitwarden`, and `sync_credentials` save only host/username/itemId metadata (`chmod 600` inside `chmod 700` directory).
 - **In-memory handling & `stdin` piping**: Passwords handled by macOS unlock dialogs or manual-login capture live strictly in memory and are passed to `bw` via environment variable or `stdin` pipe — never through chat logs, disk files, or CLI arguments.

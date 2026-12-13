@@ -45,6 +45,7 @@ const BOOLEAN_FLAGS = new Set([
   'all-vaults',
   'write-secrets-env',
   'no-keychain',
+  'allow-unsafe-code',
 ]);
 
 function defaultConfigDir() {
@@ -70,6 +71,7 @@ Usage:
   playwright-mcp-dualhead reset-login-guard [<item name or id>] [--credentials-file <path>]
 
 Server options:
+  --allow-unsafe-code        Expose browser_run_code_unsafe (runs arbitrary code on this machine; off by default)
   --storage-state <path>     Load/save browser cookies & localStorage (loads if present, saves on handoff)
   --credentials-file <path>  Enable browser_auto_login & sync_credentials using credential index JSON
   --bitwarden-file <path>    Alias for --credentials-file (legacy compatibility)
@@ -339,6 +341,9 @@ async function main() {
     remoteBind: flags['remote-bind'] || process.env.PLAYWRIGHT_REMOTE_BIND || '127.0.0.1',
     remoteTtlSeconds: Number.isFinite(remoteTtl) ? remoteTtl : 300,
     notifyWebhook: flags['notify-webhook'] || process.env.PLAYWRIGHT_NOTIFY_WEBHOOK,
+    allowUnsafeCode:
+      Boolean(flags['allow-unsafe-code']) ||
+      process.env.PLAYWRIGHT_ALLOW_UNSAFE_CODE === '1',
   };
 
   const rawHttpPort = flags['http-port'] ?? process.env.PLAYWRIGHT_HTTP_PORT;

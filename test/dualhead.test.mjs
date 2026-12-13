@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import nodeHttp from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -33,6 +35,9 @@ import {
 } from '../src/remote-handoff.mjs';
 import { redactText, redactToolResult, watchPassword } from '../src/redact.mjs';
 import { createLoginGuard, loginGuardPath, resetLoginGuard } from '../src/login-guard.mjs';
+import { renderSavePreviewHtml } from '../src/save-preview.mjs';
+import { getMessages } from '../src/i18n.mjs';
+import { openHandoffWindow } from '../src/handoff.mjs';
 import { hasConflictingExtra, mergeItemFields, planCustomFields } from '../src/login-form.mjs';
 import {
   encodeRfc2047Header,
@@ -1178,6 +1183,7 @@ test('startRemoteHandoff emits overwrite saveOffer and saves to Bitwarden on fin
         },
       ],
       saveFn: async (payload) => {
+        if (payload.dryRun) return { action: 'updated', targetId: payload.existingItemId, itemName: 'x', uri: 'https://example.com' };
         savedPayload = payload;
         return {
           action: 'updated',
@@ -1212,6 +1218,17 @@ test('startRemoteHandoff emits overwrite saveOffer and saves to Bitwarden on fin
     assert.equal(offer.mode, 'overwrite');
     assert.equal(offer.existingItemId, 'bw-item-42');
     assert.equal('password' in offer, false);
+
+    // Saving without having seen the content is ignored.
+    ws.sendJson({ type: 'finish', saveToBitwarden: true });
+    ws.sendJson({ type: 'previewSave' });
+    const previewFrame = await ws.waitForFrame((f) => {
+      if (f.opcode !== 0x1) return false;
+      return JSON.parse(f.payload.toString('utf8')).type === 'savePreview';
+    }, 3000);
+    const preview = JSON.parse(previewFrame.payload.toString('utf8'));
+    assert.ok(preview.rows.some((r) => r.secret && r.value === 'updated-pw-999'));
+    assert.equal(savedPayload, null);
 
     ws.sendJson({ type: 'finish', saveToBitwarden: true });
     const closedFrame = await ws.waitForFrame((f) => {
@@ -1726,5 +1743,326 @@ test('a blocked submission leaves no password typed into the form', async () => 
       assert.equal(await page.locator('[name="password"]').inputValue(), '');
       assert.equal(await page.title(), '');
     });
+  }
+});
+
+test('"type it again" inputs are filled without asking', async () => {
+  const page1 = `<form ${SHOW_SUBMITTED}>
+    <input type="email" name="email"><input name="email_confirm" placeholder="メールアドレス（確認）">
+    <input type="password" name="password"><input type="password" name="password2">
+    <button type="submit">ログイン</button></form>`;
+  await withSite({ '/login': page1 }, async (page) => {
+    await page.goto('https://confirm.example/login');
+    const outcome = await performAutoLogin(page, { name: 'c', username: 'a@example.com' }, { resolvePassword: async () => 'pw-1234' });
+    assert.equal(outcome.ok, true, outcome.message);
+    assert.equal(await page.title(), 'a@example.com|a@example.com|pw-1234|pw-1234');
+
+    // The repeated address is not recorded as a second identifier.
+    await page.goto('https://confirm.example/login');
+    await page.fill('[name="email"]', 'a@example.com');
+    await page.fill('[name="email_confirm"]', 'a@example.com');
+    await page.fill('[name="password"]', 'pw-1234');
+    await page.fill('[name="password2"]', 'pw-1234');
+    const captured = await readLoginInputsFromPage(page);
+    assert.deepEqual(captured.fields.map((f) => [f.role, f.selector]), [
+      ['username', 'input[name="email"]'],
+      ['password', 'input[name="password"]'],
+    ]);
+  });
+});
+
+test('nothing is typed when the inputs cannot be told apart, and captcha goes to the human', async () => {
+  const cases = [
+    ['needs_mapping', THREE_FIELDS],
+    ['needs_mapping', `<form><input name="userId"><input type="password" name="current"><input type="password" name="pin"><button>ログイン</button></form>`],
+    ['needs_mapping', `<form><input name="userId"><input type="password" name="new" autocomplete="new-password"><button>登録</button></form>`],
+    ['challenge', `<form><input name="userId"><input type="password" name="password"><input name="captcha"><button>ログイン</button></form>`],
+  ];
+  for (const [expected, body] of cases) {
+    await withSite({ '/login': body }, async (page) => {
+      await page.goto('https://ambiguous.example/login');
+      const outcome = await performAutoLogin(page, { name: 'a', username: 'taro' }, { resolvePassword: async () => 'pw-1234' });
+      assert.equal(outcome.reason, expected, body);
+      assert.deepEqual(await page.locator('input').evaluateAll((els) => els.map((el) => el.value).filter(Boolean)), []);
+    });
+  }
+});
+
+/** A local site plus an HTTP MCP server using a one-entry credential index. */
+async function withMcp(pages, options, run) {
+  const site = nodeHttp.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(pages[req.url.split('?')[0]] || '<title>home</title><p>ok</p>');
+  });
+  await new Promise((r) => site.listen(0, '127.0.0.1', r));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-'));
+  const credentialsPath = path.join(dir, 'credentials.json');
+  const entry = { provider: 'bitwarden', itemId: 's1', name: 'Local', hosts: ['127.0.0.1'], username: 'taro', password: 'pw-local-1', revisionDate: 'r1' };
+  fs.writeFileSync(credentialsPath, JSON.stringify({ entries: [entry] }));
+  const srv = await startHttpMcpServer({
+    httpPort: 0, httpHost: '127.0.0.1', apiKey: 'k', autoUa: false, notify: false, startupUnlock: false, credentialsPath, ...options,
+  });
+  let session;
+  let id = 0;
+  const rpc = async (method, params) => {
+    const res = await fetch(srv.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: 'Bearer k',
+        ...(session ? { 'mcp-session-id': session } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', ...(method.startsWith('notifications/') ? {} : { id: (id += 1) }), method, params }),
+    });
+    session = res.headers.get('mcp-session-id') || session;
+    const raw = await res.text();
+    const line = raw.split(/\r?\n/).find((l) => l.startsWith('data: '));
+    return raw ? JSON.parse(line ? line.slice(6) : raw).result : null;
+  };
+  const call = async (name, args = {}) => {
+    const result = await rpc('tools/call', { name, arguments: args });
+    return { ...result, text: result.content.map((c) => c.text).join('\n') };
+  };
+  try {
+    await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    await rpc('notifications/initialized');
+    await run({
+      call,
+      tools: async () => (await rpc('tools/list', {})).tools.map((t) => t.name),
+      origin: `http://127.0.0.1:${site.address().port}`,
+      statePath: loginGuardPath(credentialsPath),
+    });
+  } finally {
+    await srv.close();
+    site.closeAllConnections?.();
+    await new Promise((r) => site.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('arbitrary code execution is hidden and refused unless enabled', async () => {
+  const code = { code: 'async (page) => 40 + 2' };
+  await withMcp({}, {}, async ({ call, tools, origin }) => {
+    assert.ok(!(await tools()).includes('browser_run_code_unsafe'));
+    // Closing a server that never opened a page leaves the process running.
+    await call('browser_navigate', { url: `${origin}/` });
+    const refused = await call('browser_run_code_unsafe', code);
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /handoff_to_human/);
+    assert.doesNotMatch(refused.text, /42/);
+  });
+  await withMcp({}, { allowUnsafeCode: true }, async ({ call, tools, origin }) => {
+    assert.ok((await tools()).includes('browser_run_code_unsafe'));
+    await call('browser_navigate', { url: `${origin}/` });
+    assert.match((await call('browser_run_code_unsafe', code)).text, /42/);
+  });
+});
+
+const GOES_TO = (where) => `onsubmit="event.preventDefault(); location.href = '${where}'"`;
+
+test('the caller can map ambiguous inputs without ever seeing values', async () => {
+  const bw = installFakeBw([{ id: 's1', type: 1, fields: [
+    { name: '会社ID', value: 'acme-secret-id', type: 0 },
+    { name: 'PIN', value: '4321-secret', type: 1 },
+  ] }]);
+  try {
+    const form = `<form ${GOES_TO('/home')}><label>会社ID <input name="company"></label>
+      <label>ユーザーID <input name="userId"></label><label>パスワード <input type="password" name="password"></label>
+      <button type="submit">ログイン</button></form>`;
+    await withMcp({ '/login': form }, {}, async ({ call, origin }) => {
+      await call('browser_navigate', { url: `${origin}/login` });
+      const asked = await call('browser_auto_login');
+      assert.match(asked.text, /Login fields need your help/);
+      assert.match(asked.text, /"会社ID"/);
+      assert.doesNotMatch(asked.text, /acme-secret-id|pw-local-1/);
+
+      const done = await call('browser_auto_login', {
+        fields: [{ input: 1, value: '会社ID' }, { input: 2, value: 'username' }, { input: 3, value: 'password' }],
+      });
+      assert.match(done.text, /given field mapping/);
+      assert.match(done.text, /report_login_failure/);
+      assert.match(done.text, /\/home/);
+      assert.doesNotMatch(done.text, /acme-secret-id|pw-local-1/);
+
+      // A hidden custom value must not land in a readable input either.
+      await call('browser_navigate', { url: `${origin}/login` });
+      await call('browser_auto_login');
+      const pin = await call('browser_auto_login', { fields: [{ input: 1, value: 'PIN' }] });
+      assert.equal(pin.isError, true);
+      assert.doesNotMatch(pin.text, /4321-secret/);
+
+      // The password must never land in a readable input.
+      await call('browser_navigate', { url: `${origin}/login` });
+      await call('browser_auto_login');
+      const wrong = await call('browser_auto_login', { fields: [{ input: 1, value: 'password' }] });
+      assert.equal(wrong.isError, true);
+      assert.doesNotMatch(wrong.text, /pw-local-1/);
+    });
+  } finally {
+    bw.restore();
+  }
+});
+
+test('a reported login error blocks the item', async () => {
+  const form = `<form ${GOES_TO('/oops')}><input name="userId"><input type="password" name="password"><button type="submit">ログイン</button></form>`;
+  await withMcp({ '/login': form, '/oops': '<p>パスワードが違います</p>' }, {}, async ({ call, origin, statePath }) => {
+    assert.equal((await call('report_login_failure')).isError, true);
+    await call('browser_navigate', { url: `${origin}/login` });
+    assert.match((await call('browser_auto_login')).text, /report_login_failure/);
+    assert.match((await call('report_login_failure', { message: 'wrong password' })).text, /stopped/);
+    assert.match(createLoginGuard(statePath).check({ provider: 'bitwarden', itemId: 's1', name: 'Local', revisionDate: 'r1' }), /rejected/);
+  });
+});
+
+test('the preview matches what is saved and writes nothing by itself', async () => {
+  const bw = installFakeBw([{ id: 'a', type: 1, name: 'Mine', login: { username: 'taro', password: 'old', uris: [] } }]);
+  try {
+    const save = (extra) => saveCredentialToBitwardenAsync({
+      url: 'https://p.example/login', title: 'P - ログイン', username: 'taro', password: 'new-pw', interactiveUnlock: false, notify: false, ...extra,
+    });
+    const update = await save({ existingItemId: 'a', dryRun: true });
+    assert.deepEqual([update.action, update.targetId, update.itemName], ['updated', 'a', 'Mine']);
+    const create = await save({ dryRun: true });
+    assert.deepEqual([create.action, create.targetId, create.itemName], ['created', null, 'P']);
+    assert.equal(bw.items().length, 1);
+    assert.equal(bw.items()[0].login.password, 'old');
+  } finally {
+    bw.restore();
+  }
+
+  const msg = getMessages('ja');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const tricky = '</script><img src=x onerror=alert(1)>';
+    await page.setContent(renderSavePreviewHtml({ rows: [{ label: 'PW', value: tricky, secret: true }] }, msg));
+    assert.equal(await page.locator('.pv-value span').textContent(), '•'.repeat(tricky.length));
+    await page.click('.pv-show');
+    assert.equal(await page.locator('.pv-value span').textContent(), tricky);
+    assert.equal(await page.locator('img').count(), 0);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('local handoff saves only from the separate confirmation window', async () => {
+  const require = createRequire(import.meta.url);
+  const core = createRequire(require.resolve('@playwright/mcp/package.json'))('playwright-core');
+  const launch = core.chromium.launch;
+  let browser;
+  core.chromium.launch = async (options) => (browser = await launch.call(core.chromium, { ...options, headless: true }));
+  const site = nodeHttp.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(req.url.startsWith('/login')
+      ? `<form ${GOES_TO('/home')}><input type="email" name="email"><input type="password" name="password"><button>ログイン</button></form>`
+      : '<p>home</p>');
+  });
+  await new Promise((r) => site.listen(0, '127.0.0.1', r));
+  const calls = [];
+  const until = async (check) => {
+    for (let i = 0; i < 100; i += 1) {
+      const value = await check();
+      if (value) return value;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error('timed out');
+  };
+  try {
+    const opened = openHandoffWindow({
+      url: `http://127.0.0.1:${site.address().port}/login`,
+      waitTimeoutSeconds: 45,
+      lang: 'ja',
+      notify: false,
+      credentialSave: {
+        enabled: true,
+        loadEntriesFn: () => [],
+        saveFn: async (payload) => {
+          calls.push(payload);
+          return { action: 'created', targetId: null, itemName: 'Site', folder: 'F', uri: 'http://127.0.0.1', username: payload.username, host: '127.0.0.1' };
+        },
+      },
+    });
+    const page = await until(() => browser?.contexts()[0]?.pages()[0]);
+    await page.locator('input[type="email"]').fill('a@example.com');
+    await page.locator('input[type="password"]').pressSequentially('pw-local-2');
+    await page.click('form button');
+    await opened;
+    await page.locator('#save-bw-btn').click();
+    const preview = await until(() => browser.contexts()[1]?.pages()[0]);
+    await preview.locator('#ok').waitFor();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].dryRun, true);
+    assert.doesNotMatch(await preview.textContent('#rows'), /pw-local-2/);
+    assert.match(await preview.textContent('#rows'), /a@example\.com/);
+    assert.doesNotMatch(await page.content(), /pw-local-2/);
+    await preview.click('#ok').catch(() => {});
+    await until(() => calls.length === 2);
+    assert.equal(calls[1].dryRun, undefined);
+    assert.equal(calls[1].password, 'pw-local-2');
+  } finally {
+    core.chromium.launch = launch;
+    await browser?.close().catch(() => {});
+    site.closeAllConnections?.();
+    await new Promise((r) => site.close(r));
+  }
+});
+
+test('honeypots, search boxes and sign-up forms are not mistaken for a plain login', async () => {
+  const login = async (body, pathname = '/login') => {
+    let result;
+    await withSite({ [pathname]: body }, async (page) => {
+      await page.goto(`https://shape.example${pathname}`);
+      const outcome = await performAutoLogin(page, { name: 's', username: 'a@example.com' }, { resolvePassword: async () => 'pw-1234' });
+      result = { reason: outcome.reason, title: await page.title() };
+    });
+    return result;
+  };
+  // A honeypot stays empty.
+  const honeypot = `<form ${SHOW_SUBMITTED}><input type="email" name="email"><input type="password" name="password">
+    <input name="confirm_email" tabindex="-1" style="position:absolute;left:-9999px"><button type="submit">ログイン</button></form>`;
+  assert.deepEqual(await login(honeypot), { reason: 'submitted', title: 'a@example.com|pw-1234|' });
+  // No <form>: inputs elsewhere on the page do not make the login ambiguous.
+  const formless = `<header><input placeholder="キーワードで検索"></header>
+    <div><div><input type="email" name="email"></div><div><input type="password" name="password"></div>
+    <button type="submit" onclick="document.title = 'sent'; this.parentElement.remove()">ログイン</button></div>
+    <footer><input type="email" name="newsletter"></footer>`;
+  assert.deepEqual(await login(formless), { reason: 'submitted', title: 'sent' });
+  const signUp = `<form><input type="email" name="email"><input type="password" name="password">
+    <input type="password" name="password_confirmation"><button type="submit">会員登録</button></form>`;
+  assert.equal((await login(signUp, '/register')).reason, 'needs_mapping');
+});
+
+test('a secret typed into a password input always goes through the guard', async () => {
+  const { guard, cleanup } = tempGuard();
+  try {
+    await withSite({ '/login': `<form onsubmit="event.preventDefault()"><input type="password" name="pin"><button type="submit">送信</button></form>` }, async (page) => {
+      await page.goto('https://pin.example/login');
+      const run = () => performAutoLogin(page, GUARDED, {
+        guard,
+        mapping: [{ selector: 'input[name="pin"]', value: 'PIN' }],
+        resolveFields: async () => ({ PIN: '4321' }),
+      });
+      assert.equal((await run()).reason, 'rejected');
+      assert.equal((await run()).reason, 'guard');
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test('saving does not fall back to a new item when the shown target is gone', async () => {
+  const bw = installFakeBw([]);
+  try {
+    await assert.rejects(
+      saveCredentialToBitwardenAsync({
+        url: 'https://p.example/login', username: 'taro', password: 'pw', existingItemId: 'gone', requireTarget: true,
+        interactiveUnlock: false, notify: false,
+      }),
+      /Nothing was saved/,
+    );
+    assert.equal(bw.items().length, 0);
+  } finally {
+    bw.restore();
   }
 });

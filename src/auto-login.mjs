@@ -208,12 +208,108 @@ async function detectChallenge(page) {
       '.g-recaptcha',
       '.h-captcha',
     ];
-    return selectors.some((sel) => document.querySelector(sel) !== null);
+    if (selectors.some((sel) => document.querySelector(sel) !== null)) return true;
+    return Array.from(
+      document.querySelectorAll('input:not([type]), input[type="text"], input[type="tel"], input[type="number"]'),
+    ).some((el) => {
+      const hint = `${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') || ''}`;
+      const rect = el.getBoundingClientRect();
+      const shown = rect.width > 0 && rect.height > 0 && window.getComputedStyle(el).visibility !== 'hidden';
+      return /captcha|画像認証/i.test(hint) && !el.value && shown;
+    });
   });
 }
 
+// "Type it again" inputs can be filled with the same value without asking anyone.
+const HINTS = {
+  confirm: 'confirm|re[-_ ]?enter|re[-_ ]?type|repeat|again|(password|passwd|pwd|mail)[-_]?2(?![a-z0-9])|確認|再入力|もう一度',
+  code: 'code|コード|otp|one[-_ ]?time|captcha',
+};
+
+/** Fill empty "confirm" inputs of the anchor's form with the password or the username. */
+async function fillConfirmInputs(anchor, username) {
+  const token = `mcp-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    const found = await anchor.evaluate(
+      (el, { hints, token: mark }) => {
+        const confirmRe = new RegExp(hints.confirm, 'i');
+        const codeRe = new RegExp(hints.code, 'i');
+        // Never a honeypot: off screen, transparent or out of the tab order.
+        const seen = (input) => {
+          const rect = input.getBoundingClientRect();
+          const style = window.getComputedStyle(input);
+          return (
+            rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom + window.scrollY > 0 &&
+            style.visibility !== 'hidden' && style.opacity !== '0' && input.tabIndex >= 0 &&
+            !input.closest('[aria-hidden="true"]')
+          );
+        };
+        return Array.from((el.form || el.parentElement?.parentElement || document).querySelectorAll('input'))
+          .filter((input) => input !== el && !input.value && !input.disabled && !input.readOnly && seen(input))
+          .map((input) => {
+            const hint = `${input.name} ${input.id} ${input.placeholder} ${input.getAttribute('aria-label') || ''} ${input.labels?.[0]?.innerText || ''}`;
+            return { input, hint };
+          })
+          .filter(({ hint }) => confirmRe.test(hint) && !codeRe.test(hint))
+          .map(({ input, hint }, index) => {
+            input.setAttribute('data-mcp-confirm', `${mark}-${index}`);
+            return {
+              index,
+              password: input.type === 'password' && el.type === 'password',
+              identifier: input.type !== 'password' && /mail|user|login|メール|ユーザ/i.test(hint),
+            };
+          });
+      },
+      { hints: HINTS, token },
+    );
+    for (const field of found || []) {
+      const value = field.password ? await anchor.inputValue() : field.identifier ? username : '';
+      if (!value) continue;
+      await anchor.page().locator(`[data-mcp-confirm="${token}-${field.index}"]`).fill(value, { timeout: 2000 });
+    }
+  } catch {
+    // Best effort: a form left incomplete is reported by the site.
+  }
+}
+
+/** Number the visible inputs so the caller can say which value belongs where. */
+export async function listLoginInputs(page) {
+  const token = `mcp-${Math.random().toString(36).slice(2, 10)}`;
+  const inputs = await page.evaluate((mark) => {
+    const types = ['text', 'email', 'tel', 'number', 'url', 'password'];
+    return Array.from(document.querySelectorAll('input'))
+      .filter((el) => {
+        const rect = el.getBoundingClientRect();
+        const shown = rect.width > 0 && rect.height > 0 && window.getComputedStyle(el).visibility !== 'hidden';
+        const hint = `${el.name} ${el.id} ${el.placeholder}`;
+        return types.includes(el.type) && shown && !el.disabled && !el.readOnly && !/search|検索/i.test(hint);
+      })
+      .slice(0, 10)
+      .map((el, index) => {
+        el.setAttribute('data-mcp-input', `${mark}-${index + 1}`);
+        return {
+          input: index + 1,
+          type: el.type,
+          name: String(el.getAttribute('name') || '').slice(0, 40),
+          autocomplete: String(el.getAttribute('autocomplete') || '').slice(0, 40),
+          label: String(el.labels?.[0]?.innerText || el.getAttribute('aria-label') || el.placeholder || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 40),
+        };
+      });
+  }, token);
+  return inputs.map((field) => ({ ...field, selector: `[data-mcp-input="${token}-${field.input}"]` }));
+}
+
 async function inspectLoginForm(page) {
-  return page.evaluate(() => {
+  return page.evaluate((hints) => {
+    const confirmRe = new RegExp(hints?.confirm, 'i');
+    const codeRe = new RegExp(hints?.code, 'i');
+    const isConfirm = (el) => {
+      const hint = `${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') || ''} ${el.labels?.[0]?.innerText || ''}`;
+      return confirmRe.test(hint) && !codeRe.test(hint);
+    };
     const isVisible = (el) => {
       if (!el) return false;
       const style = window.getComputedStyle(el);
@@ -227,12 +323,7 @@ async function inspectLoginForm(page) {
     const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(
       (el) => isVisible(el) && !el.disabled && !el.readOnly,
     );
-    if (pwInputs.length > 1) return null;
-
-    const pw = pwInputs[0] || null;
-    if (pw && (pw.getAttribute('autocomplete') || '').toLowerCase() === 'new-password') {
-      return null;
-    }
+    const pw = pwInputs.find((el) => !isConfirm(el)) || pwInputs[0] || null;
 
     const scope = pw?.form || document;
     const textCandidates = Array.from(
@@ -247,14 +338,15 @@ async function inspectLoginForm(page) {
       const hint = `${el.name || ''} ${el.id || ''} ${el.placeholder || ''}`.toLowerCase();
       if (ac === 'username' || ac === 'email') return 100;
       if (type === 'email') return 90;
+      if (/search|query|keyword|検索|キーワード|q\b/.test(hint)) return -100;
       if (/user|email|login|account|mail|id/.test(hint)) return 80;
-      if (/search|query|q\b/.test(hint)) return -100;
       return pw ? 10 : 0;
     };
 
     let bestUser = null;
     let bestScore = 0;
-    for (const el of textCandidates) {
+    const primary = textCandidates.filter((el) => !isConfirm(el));
+    for (const el of primary.length > 0 ? primary : textCandidates) {
       const score = scoreCandidate(el);
       if (score > bestScore) {
         bestScore = score;
@@ -265,6 +357,38 @@ async function inspectLoginForm(page) {
     if (!pw && (!bestUser || bestScore < 80)) {
       return null;
     }
+
+    const anchor = pw || bestUser;
+    let box = anchor.form;
+    if (!box) {
+      box = anchor.parentElement;
+      const other = pw && bestUser;
+      while (box?.parentElement && (other ? !box.contains(other) : box.querySelectorAll('input').length < 2)) {
+        box = box.parentElement;
+      }
+    }
+    const isShownToPeople = (el) => {
+      const rect = el.getBoundingClientRect();
+      return rect.right > 0 && el.tabIndex >= 0 && !el.closest('[aria-hidden="true"]');
+    };
+
+    // A sign-up form that repeats the password is not a login to submit unasked.
+    const signUp =
+      pwInputs.some((el) => el !== pw && isConfirm(el)) &&
+      (/register|sign[-_]?up|registration|join|entry/i.test(window.location.pathname) ||
+        Array.from(box?.querySelectorAll('button, input[type="submit"]') || []).some((b) =>
+          /sign\s*up|register|create\s.*account|登録|アカウント.*作成/i.test(`${b.innerText || ''} ${b.value || ''}`),
+        ));
+    // Decide on names alone only when every empty input is accounted for.
+    const unexplained =
+      signUp ||
+      (pw?.getAttribute('autocomplete') || '').toLowerCase() === 'new-password' ||
+      pwInputs.some((el) => el !== pw && !isConfirm(el)) ||
+      textCandidates.some(
+        (el) =>
+          el !== bestUser && !el.value && !isConfirm(el) && box?.contains(el) && isShownToPeople(el) && scoreCandidate(el) > -100,
+      );
+    if (unexplained) return { mode: 'ambiguous' };
 
     const btnScope = bestUser?.form || scope;
     const buttons = Array.from(
@@ -294,7 +418,7 @@ async function inspectLoginForm(page) {
       hasUserField: Boolean(bestUser),
       hasSubmitButton: Boolean(submitBtn),
     };
-  });
+  }, HINTS);
 }
 
 async function submitAndWait(page, triggerLocator, hasSubmitButton, submitLocator) {
@@ -379,7 +503,7 @@ async function passwordWasRejected(page, submitted) {
 }
 
 /** So that clicking the button again cannot resend the refused password. */
-async function clearPasswordInputs(page) {
+export async function clearPasswordInputs(page) {
   for (const input of await page.locator('input[type="password"]:visible').all()) {
     await input.fill('', { timeout: 1000 }).catch(() => {});
   }
@@ -417,7 +541,7 @@ function guardError(reason) {
  * Returns true once the password was submitted; false leaves the rest to the
  * heuristic flow. Passwords only ever go into type=password inputs.
  */
-async function loginWithRecordedForm(page, form, getValue, beforePasswordSubmit) {
+async function loginWithRecordedForm(page, form, getValue, { beforePasswordSubmit, username, progress }) {
   const done = new Set();
   for (let step = 0; step < 3; step += 1) {
     const present = (await visibleRecordedFields(page, form.fields)).filter(
@@ -436,7 +560,8 @@ async function loginWithRecordedForm(page, form, getValue, beforePasswordSubmit)
     let passwordLocator = null;
     for (const { field, locator } of present) {
       const secret = field.role === 'password' || field.secret;
-      if (secret && (await locator.getAttribute('type').catch(() => null)) !== 'password') return false;
+      const inPasswordInput = (await locator.getAttribute('type').catch(() => null)) === 'password';
+      if (secret && !inPasswordInput) return false;
       const value = await getValue(field);
       if (!value) return false;
       if ((await locator.inputValue().catch(() => '')) !== value) {
@@ -448,11 +573,13 @@ async function loginWithRecordedForm(page, form, getValue, beforePasswordSubmit)
       }
       done.add(field.selector);
       last = locator;
-      if (field.role === 'password') passwordLocator = locator;
+      if (field.role === 'password' || inPasswordInput) passwordLocator = locator;
     }
 
+    await fillConfirmInputs(passwordLocator || last, username);
     if (passwordLocator) await beforePasswordSubmit(passwordLocator);
     await submitFrom(page, last);
+    progress.submitted = true;
     if (passwordLocator) return true;
 
     const next = form.fields.find((f) => f.role === 'password');
@@ -471,7 +598,7 @@ async function loginWithRecordedForm(page, form, getValue, beforePasswordSubmit)
  * Execute 1-step or 2-step login on page using entry, fetching password lazily via resolvePassword if needed.
  */
 export async function performAutoLogin(page, entry, options = {}) {
-  const { resolvePassword, resolveUsername, resolveFields, guard } = options;
+  const { resolvePassword, resolveUsername, resolveFields, guard, mapping } = options;
   let submission = null;
   const beforePasswordSubmit = async (locator) => {
     submission = { name: await locator.getAttribute('name').catch(() => null), url: page.url() };
@@ -489,12 +616,24 @@ export async function performAutoLogin(page, entry, options = {}) {
 
   const fetchPassword = async () => entry.password || (resolvePassword ? resolvePassword(entry) : '');
 
-  if (entry.form?.fields?.length && (await visibleRecordedFields(page, entry.form.fields)).length > 0) {
+  // A mapping given by the caller replaces the recorded form for this attempt.
+  const form = mapping
+    ? {
+        fields: mapping.map(({ selector, value, secret = true }) =>
+          value === 'username' || value === 'password'
+            ? { role: value, selector }
+            : { role: 'extra', selector, name: value, secret },
+        ),
+      }
+    : entry.form;
+  const progress = { submitted: false };
+
+  if (form?.fields?.length && (await visibleRecordedFields(page, form.fields)).length > 0) {
     let extras = null;
     let password = null;
     let submitted = false;
     try {
-      submitted = await loginWithRecordedForm(page, entry.form, async (field) => {
+      submitted = await loginWithRecordedForm(page, form, async (field) => {
         if (field.role === 'username') return resolvedUsername;
         if (field.role === 'password') {
           password ??= await fetchPassword();
@@ -505,7 +644,7 @@ export async function performAutoLogin(page, entry, options = {}) {
         const value = Object.hasOwn(extras, field.name) ? String(extras[field.name]) : '';
         rememberPassword(value);
         return value;
-      }, beforePasswordSubmit);
+      }, { beforePasswordSubmit, username: resolvedUsername, progress });
     } catch (err) {
       // Nothing may stay typed in a form that was not submitted through the guard.
       await clearPasswordInputs(page).catch(() => {});
@@ -523,9 +662,17 @@ export async function performAutoLogin(page, entry, options = {}) {
         entry,
         guard,
         submission,
-        `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}) using the recorded form.`,
+        `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}) using the ${mapping ? 'given field mapping' : 'recorded form'}.`,
       );
     }
+  }
+  // A mapping that submitted nothing must not turn into a guess.
+  if (mapping && !progress.submitted) {
+    return {
+      ok: false,
+      reason: 'mapping_failed',
+      message: `Nothing was sent for "${entry.name}": a mapped input is gone, a value is missing in the saved item, or "password" was mapped to a non-password input.`,
+    };
   }
 
   let plan = await inspectLoginForm(page);
@@ -536,6 +683,13 @@ export async function performAutoLogin(page, entry, options = {}) {
       message: `No login form detected on ${page.url()}. If a "Sign in with email/password" button is shown, click it first.`,
     };
   }
+
+  const needsMapping = {
+    ok: false,
+    reason: 'needs_mapping',
+    message: `The inputs for "${entry.name}" on ${page.url()} cannot be matched by name. Nothing was typed or sent.`,
+  };
+  if (plan.mode === 'ambiguous') return needsMapping;
 
   if (plan.mode === 'username_step') {
     if (!resolvedUsername) {
@@ -548,6 +702,7 @@ export async function performAutoLogin(page, entry, options = {}) {
     const userLocator = page.locator(`[data-mcp-autologin-user="${plan.token}"]`);
     const submitLocator = page.locator(`[data-mcp-autologin-submit="${plan.token}"]`);
     await userLocator.fill(resolvedUsername);
+    await fillConfirmInputs(userLocator, resolvedUsername);
     await submitAndWait(page, userLocator, plan.hasSubmitButton, submitLocator);
 
     await page
@@ -565,6 +720,7 @@ export async function performAutoLogin(page, entry, options = {}) {
     }
 
     plan = await inspectLoginForm(page);
+    if (plan?.mode === 'ambiguous') return needsMapping;
     if (!plan || plan.mode !== 'password_step') {
       return {
         ok: false,
@@ -609,6 +765,8 @@ export async function performAutoLogin(page, entry, options = {}) {
     rememberPassword(password);
     await pwLocator.fill(password);
   }
+
+  await fillConfirmInputs(pwLocator, resolvedUsername);
 
   try {
     await beforePasswordSubmit(pwLocator);

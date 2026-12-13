@@ -1,3 +1,4 @@
+import { PREVIEW_CSS, PREVIEW_ROWS_SCRIPT, prepareSave } from './save-preview.mjs';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { CapturedCredentialStore, readLoginInputsFromPage } from './credential-capture.mjs';
@@ -208,6 +209,8 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
     background: rgba(5, 8, 15, 0.85); text-align: center; padding: 24px; z-index: 20;
   }
   .status-overlay.show { display: flex; }
+  .preview-card { width: 100%; max-width: 440px; max-height: 90vh; overflow: auto; font-size: 14px; }
+  ${PREVIEW_CSS}
   .status-card {
     background: #111827; border: 1px solid #1f2937; border-radius: 14px; padding: 22px; max-width: 380px;
   }
@@ -226,6 +229,17 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
     <div id="save-bar" class="save-bar">
       <span id="save-bar-text" class="save-bar-text"></span>
       <button id="save-bw-btn" class="btn save-bw" type="button">${escapeHtml(msg.saveBwCreateBtn)}</button>
+    </div>
+    <div id="preview" class="status-overlay">
+      <div class="status-card preview-card">
+        <h3>${escapeHtml(msg.previewTitle)}</h3>
+        <div id="preview-rows"></div>
+        <p id="preview-note" class="pv-note"></p>
+        <div class="pv-actions">
+          <button id="preview-back" class="pv-back" type="button">${escapeHtml(msg.previewBack)}</button>
+          <button id="preview-ok" class="pv-ok" type="button">${escapeHtml(msg.previewConfirm)}</button>
+        </div>
+      </div>
     </div>
     <div id="stage" class="stage">
       <canvas id="screen" width="${viewport.width}" height="${viewport.height}"></canvas>
@@ -272,6 +286,8 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       const maskBtn = document.getElementById('mask-btn');
       const viewBtn = document.getElementById('view-btn');
       const overlay = document.getElementById('overlay');
+      const preview = document.getElementById('preview');
+      let pendingSaveLabel = '';
       const overlayTitle = document.getElementById('overlay-title');
       const overlaySub = document.getElementById('overlay-sub');
 
@@ -412,7 +428,15 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
             saveBar.className = 'save-bar';
             saveBarText.textContent = '';
           }
+        } else if (msg.type === 'savePreview') {
+          saveBwBtn.disabled = false;
+          saveBwBtn.textContent = pendingSaveLabel;
+          renderPreviewRows(document.getElementById('preview-rows'), msg.rows || [], ${JSON.stringify(msg.previewShow)});
+          document.getElementById('preview-note').textContent = msg.error || msg.note || '';
+          document.getElementById('preview-ok').style.display = msg.error ? 'none' : '';
+          preview.classList.add('show');
         } else if (msg.type === 'closed') {
+          preview.classList.remove('show');
           overlayTitle.textContent = msg.title || overlayTitle.textContent;
           overlaySub.textContent = msg.message || overlaySub.textContent;
           overlay.classList.add('show');
@@ -514,11 +538,19 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
         send({ type: 'finish', saveToBitwarden: false });
       });
       saveBwBtn.addEventListener('click', () => {
-        doneBtn.disabled = true;
+        pendingSaveLabel = saveBwBtn.textContent;
         saveBwBtn.disabled = true;
         saveBwBtn.textContent = saveBwSavingBtnLabel;
+        send({ type: 'previewSave' });
+      });
+      document.getElementById('preview-back').addEventListener('click', () => preview.classList.remove('show'));
+      document.getElementById('preview-ok').addEventListener('click', () => {
+        doneBtn.disabled = true;
+        saveBwBtn.disabled = true;
+        preview.classList.remove('show');
         send({ type: 'finish', saveToBitwarden: true });
       });
+      ${PREVIEW_ROWS_SCRIPT}
     })();
   </script>
 </body>
@@ -602,6 +634,7 @@ export async function startRemoteHandoff({
   const capturedStore = new CapturedCredentialStore();
   const releasePassword = watchPassword(() => capturedStore.peekRaw()?.password);
   const canSaveToBitwarden = Boolean(credentialSave?.enabled && typeof credentialSave?.saveFn === 'function');
+  let confirmedSave = null;
 
   const waitBrief = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 
@@ -819,19 +852,9 @@ export async function startRemoteHandoff({
       if (persistStateFn && storagePath) {
         await persistStateFn(page.context(), storagePath).catch(() => {});
       }
-      if (saveToBitwarden && canSaveToBitwarden && capturedStore.hasCredential()) {
-        const raw = capturedStore.peekRaw();
-        const offer = buildOfferForUi();
+      if (saveToBitwarden && canSaveToBitwarden && confirmedSave) {
         try {
-          const saved = await credentialSave.saveFn({
-            url: raw.url,
-            title: raw.title,
-            username: raw.username,
-            password: raw.password,
-            existingItemId: offer.mode === 'overwrite' ? offer.existingItemId : null,
-            candidateItemIds: offer.mode === 'overwrite' ? offer.candidateItemIds : [],
-            fields: raw.fields,
-          });
+          const saved = await credentialSave.saveFn(confirmedSave);
           bitwardenSave = { ok: true, ...saved };
         } catch (err) {
           bitwardenSave = { ok: false, error: err.message };
@@ -1103,7 +1126,24 @@ export async function startRemoteHandoff({
         await page.reload({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
         sendToClient({ type: 'meta', url: page.url() });
         await pushFreshFrame();
+      } else if (ev.type === 'previewSave') {
+        if (!canSaveToBitwarden || !capturedStore.hasCredential()) return;
+        try {
+          const prepared = await prepareSave({
+            saveFn: credentialSave.saveFn,
+            raw: capturedStore.peekRaw(),
+            offer: buildOfferForUi(),
+            msg,
+          });
+          confirmedSave = prepared.payload;
+          sendToClient({ type: 'savePreview', ...prepared.preview });
+        } catch (err) {
+          confirmedSave = null;
+          sendToClient({ type: 'savePreview', rows: [], error: msg.previewFailed(err.message) });
+        }
       } else if (ev.type === 'finish') {
+        // Nothing is saved that was not shown first.
+        if (ev.saveToBitwarden && !confirmedSave) return;
         await cleanup({ status: 'completed', saveToBitwarden: Boolean(ev.saveToBitwarden) });
       }
     };

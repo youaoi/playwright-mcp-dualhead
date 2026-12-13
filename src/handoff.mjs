@@ -1,3 +1,4 @@
+import { prepareSave, renderSavePreviewHtml } from './save-preview.mjs';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -302,17 +303,13 @@ function buildOverlayInitScript() {
         const doneBtn = shadow.getElementById('done-btn');
         const saveBwBtn = shadow.getElementById('save-bw-btn');
         doneBtn.textContent = buttonLabel;
-        const finishWith = async (saveToBitwarden) => {
+        const finish = async () => {
           doneBtn.disabled = true;
           saveBwBtn.disabled = true;
-          if (saveToBitwarden) {
-            saveBwBtn.textContent = saveBwSavingBtn;
-          } else {
-            doneBtn.textContent = buttonSaving;
-          }
+          doneBtn.textContent = buttonSaving;
           try {
             if (typeof window.__mcpFinishHandoff === 'function') {
-              await window.__mcpFinishHandoff({ saveToBitwarden });
+              await window.__mcpFinishHandoff();
             }
           } catch {
             doneBtn.disabled = false;
@@ -321,8 +318,19 @@ function buildOverlayInitScript() {
             render();
           }
         };
-        doneBtn.addEventListener('click', () => void finishWith(false));
-        saveBwBtn.addEventListener('click', () => void finishWith(true));
+        // Saving happens only from the confirmation window the server opens.
+        const review = async () => {
+          saveBwBtn.disabled = true;
+          saveBwBtn.textContent = saveBwSavingBtn;
+          try {
+            await window.__mcpPreviewSave?.();
+          } finally {
+            saveBwBtn.disabled = false;
+            render();
+          }
+        };
+        doneBtn.addEventListener('click', () => void finish());
+        saveBwBtn.addEventListener('click', () => void review());
         document.documentElement.appendChild(host);
       }
       const bar = host.shadowRoot.querySelector('.bar');
@@ -498,7 +506,7 @@ export async function openHandoffWindow({
     }
   };
 
-  const finishSession = async ({ save = true, saveToBitwarden = false, statusOverride } = {}) => {
+  const finishSession = async ({ save = true, confirmedSave = null, statusOverride } = {}) => {
     if (finishing) return;
     finishing = true;
     clearInterval(pollTimer);
@@ -507,19 +515,9 @@ export async function openHandoffWindow({
     if (save) {
       await captureFullState();
       await persistAndSync();
-      if (saveToBitwarden && canSaveToBitwarden && capturedStore.hasCredential()) {
-        const raw = capturedStore.peekRaw();
-        const offer = buildOfferForUi();
+      if (confirmedSave && canSaveToBitwarden) {
         try {
-          const saved = await credentialSave.saveFn({
-            url: raw.url,
-            title: raw.title,
-            username: raw.username,
-            password: raw.password,
-            existingItemId: offer.mode === 'overwrite' ? offer.existingItemId : null,
-            candidateItemIds: offer.mode === 'overwrite' ? offer.candidateItemIds : [],
-            fields: raw.fields,
-          });
+          const saved = await credentialSave.saveFn(confirmedSave);
           bitwardenSave = { ok: true, ...saved };
         } catch (err) {
           bitwardenSave = { ok: false, error: err.message };
@@ -538,18 +536,69 @@ export async function openHandoffWindow({
     registerCancel(() => finishSession({ save: false, statusOverride: 'cancelled_by_remote' }));
   }
 
-  await context.exposeBinding('__mcpFinishHandoff', async (_source, opts = {}) => {
+  // A separate window, so the site's scripts never see what is being saved.
+  let previewContext = null;
+  let preparing = false;
+  let shownCapture = '';
+  const captureKey = () => {
+    const { capturedAt, ...capture } = capturedStore.peekRaw() ?? {};
+    return JSON.stringify(capture);
+  };
+  const closePreview = async () => {
+    const open = previewContext;
+    previewContext = null;
+    await open?.close().catch(() => {});
+  };
+  await context.exposeBinding('__mcpPreviewSave', async () => {
+    if (finishing || preparing || !canSaveToBitwarden || !capturedStore.hasCredential()) return;
+    preparing = true;
+    try {
+      await openPreview();
+    } finally {
+      preparing = false;
+    }
+  });
+
+  async function openPreview() {
+    await closePreview();
+    shownCapture = captureKey();
+    let prepared = null;
+    let error = '';
+    try {
+      prepared = await prepareSave({
+        saveFn: credentialSave.saveFn,
+        raw: capturedStore.peekRaw(),
+        offer: buildOfferForUi(),
+        msg,
+      });
+    } catch (err) {
+      error = err.message;
+    }
+    if (finishing) return;
+    previewContext = await browser.newContext({ viewport: { width: 520, height: 640 } });
+    const previewPage = await previewContext.newPage();
+    const opened = previewContext;
+    previewPage.on('close', () => void opened.close().catch(() => {}));
+    await previewPage.exposeBinding('__mcpPreviewChoice', async (_source, confirmed) => {
+      if (confirmed && prepared) await finishSession({ save: true, confirmedSave: prepared.payload });
+      else await closePreview();
+    });
+    await previewPage.setContent(renderSavePreviewHtml(prepared?.preview ?? { error }, msg));
+  }
+
+  await context.exposeBinding('__mcpFinishHandoff', async (_source) => {
     const first = !userInteracted;
     userInteracted = true;
     if (first && typeof onUserActivity === 'function') {
       await Promise.resolve(onUserActivity()).catch(() => {});
     }
-    await finishSession({ save: true, saveToBitwarden: Boolean(opts?.saveToBitwarden) });
+    await finishSession({ save: true });
   });
 
   await context.exposeBinding('__mcpReportCapturedCredential', async (source, payload) => {
     if (!canSaveToBitwarden || finishing) return;
     if (capturedStore.record(payload)) {
+      if (previewContext && captureKey() !== shownCapture) await closePreview();
       await pushOfferToPage(source?.page || page);
     }
   });

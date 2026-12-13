@@ -2,6 +2,7 @@ import { DEFAULT_OP_VAULT, fetchOnePasswordPassword, syncOnePasswordAsync } from
 import {
   DEFAULT_BITWARDEN_FOLDER,
   fetchBitwardenCustomFields,
+  fetchBitwardenFieldInfo,
   fetchBitwardenPassword,
   isBitwardenCliAvailable,
   saveCredentialToBitwardenAsync,
@@ -68,6 +69,10 @@ export async function resolveEntryPassword(entry, context = {}) {
 /** Values of the extra inputs named by `entry.form` (Bitwarden only). */
 export async function resolveEntryFields(entry, context = {}) {
   return entry?.provider === 'bitwarden' ? fetchBitwardenCustomFields(entry, context) : {};
+}
+
+export async function resolveEntryFieldInfo(entry, context = {}) {
+  return entry?.provider === 'bitwarden' ? fetchBitwardenFieldInfo(entry, context) : { values: {}, plain: [] };
 }
 
 /**
