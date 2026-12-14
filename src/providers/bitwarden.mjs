@@ -641,6 +641,7 @@ export function buildBitwardenCreatePayload({
   password,
   customFields = [],
   form = null,
+  notes = null,
 }) {
   return {
     type: 1,
@@ -648,7 +649,7 @@ export function buildBitwardenCreatePayload({
     name: String(name || 'Login'),
     favorite: false,
     reprompt: 0,
-    notes: null,
+    notes: notes ? String(notes) : null,
     fields: mergeItemFields([], { customFields, form }),
     login: {
       uris: uri ? [{ match: null, uri: String(uri) }] : [],
@@ -731,6 +732,7 @@ export async function saveCredentialToBitwardenAsync({
   timeoutSeconds,
   dryRun = false,
   requireTarget = false,
+  notes = null,
 } = {}) {
   if (!password) {
     throw new Error('Cannot save to Bitwarden: password is empty.');
@@ -823,6 +825,7 @@ export async function saveCredentialToBitwardenAsync({
       password,
       customFields,
       form,
+      notes,
     });
     const createdRaw = await runCliAsync(bwBin, ['create', 'item'], {
       env,
@@ -835,6 +838,7 @@ export async function saveCredentialToBitwardenAsync({
 
   let totalEntries = null;
   if (jsonOutPath) {
+    // The item is saved either way; a failed index refresh must not read as a failed save.
     const syncRes = await syncBitwardenAsync({
       folderName: targetFolder,
       jsonOutPath,
@@ -843,8 +847,11 @@ export async function saveCredentialToBitwardenAsync({
       notify,
       interactiveUnlock: false,
       timeoutSeconds,
+    }).catch((err) => {
+      console.error(`[playwright-mcp-dualhead] Saved to Bitwarden, but the index refresh failed: ${err.message}`);
+      return null;
     });
-    totalEntries = syncRes.totalEntries;
+    totalEntries = syncRes?.totalEntries ?? null;
   }
 
   return {
@@ -855,6 +862,61 @@ export async function saveCredentialToBitwardenAsync({
     folderName: targetFolder,
     totalEntries,
   };
+}
+
+/**
+ * Change one item made by this tool (a sign-up): its password, username, name or
+ * notes. The password goes through stdin, never argv. The index is synced after.
+ */
+export async function updateBitwardenItemAsync({
+  itemId,
+  password,
+  username,
+  name,
+  notes,
+  folderName,
+  jsonOutPath,
+  lang = 'en',
+  notify = true,
+  interactiveUnlock = true,
+  timeoutSeconds,
+} = {}) {
+  if (!itemId) throw new Error('Cannot update a Bitwarden item without its id.');
+  const bwBin = findBwBinary();
+  const env = await ensureBitwardenEnvAsync({
+    bwBin,
+    itemLabel: name || itemId,
+    lang,
+    notify,
+    interactiveUnlock,
+    allowManualHandoff: false,
+    timeoutSeconds,
+  });
+  const item = JSON.parse(await runCliAsync(bwBin, ['get', 'item', itemId], { env, timeout: 30000 }));
+  const updated = structuredClone(item);
+  updated.login = { uris: [], totp: null, ...(updated.login || {}) };
+  if (password !== undefined) updated.login.password = String(password);
+  if (username !== undefined) updated.login.username = String(username);
+  if (name !== undefined) updated.name = String(name);
+  if (notes !== undefined) updated.notes = notes ? String(notes) : null;
+  const saved = JSON.parse(
+    await runCliAsync(bwBin, ['edit', 'item', itemId], { env, input: encodeBwPayload(updated), timeout: 30000 }),
+  );
+  if (jsonOutPath) {
+    const meta = readCredentialIndexMeta(jsonOutPath);
+    await syncBitwardenAsync({
+      folderName: String(folderName || '').trim() || meta.folder || DEFAULT_BITWARDEN_FOLDER,
+      jsonOutPath,
+      merge: true,
+      lang,
+      notify,
+      interactiveUnlock: false,
+      timeoutSeconds,
+    }).catch((err) => {
+      console.error(`[playwright-mcp-dualhead] Updated the Bitwarden item, but the index refresh failed: ${err.message}`);
+    });
+  }
+  return { itemId: saved?.id || itemId, name: saved?.name || updated.name };
 }
 
 export async function fetchBitwardenPassword(entry, context = {}) {

@@ -8,9 +8,10 @@ import {
   isBitwardenCliAvailable,
   saveCredentialToBitwardenAsync,
   syncBitwardenAsync,
+  updateBitwardenItemAsync,
 } from './bitwarden.mjs';
 
-export { isBitwardenCliAvailable, saveCredentialToBitwardenAsync };
+export { isBitwardenCliAvailable, saveCredentialToBitwardenAsync, updateBitwardenItemAsync };
 import {
   findCliBinary,
   loadSecretsFile,

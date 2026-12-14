@@ -10,6 +10,10 @@ const MESSAGES = {
     defaultHandoffReason: 'Manual action required',
     defaultLoginReason: 'Manual login',
     defaultChallengeReason: 'Verification challenge',
+    registerPendingSuffix: ' (unconfirmed)',
+    registerPendingNote: (at) =>
+      `Created by the AI during a sign-up on ${at}. Whether the account was created is not confirmed yet.`,
+    registerConfirmedNote: (at) => `Created by the AI during a sign-up. The AI confirmed the account on ${at}.`,
     defaultBwManualReason: 'Bitwarden locked (manual login chosen)',
     bwUnlockTitle: 'Bitwarden Unlock Required',
     bwUnlockPrompt: (itemName) =>
@@ -73,6 +77,9 @@ const MESSAGES = {
     defaultHandoffReason: '手動操作・認証の対応',
     defaultLoginReason: '手動ログイン',
     defaultChallengeReason: '認証チャレンジの対応',
+    registerPendingSuffix: '（未確認）',
+    registerPendingNote: (at) => `${at} にAIが会員登録中に作成しました。登録が完了したかは未確認です。`,
+    registerConfirmedNote: (at) => `AIが会員登録中に作成しました。${at} にAIが登録の完了を確認しました。`,
     defaultBwManualReason: 'Bitwarden 未解錠のため手動ログイン',
     bwUnlockTitle: 'Bitwarden のアンロックが必要です',
     bwUnlockPrompt: (itemName) =>
