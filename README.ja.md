@@ -90,6 +90,9 @@ MCP クライアント (stdio / Streamable HTTP)
 - **3項目以上のフォーム**: 手動ログインから保存すると、どの欄に何を入れたか（値なし）を `mcp_form` に記録します。会社 ID などの追加の値は、非表示のカスタムフィールドに保存します。次回からは自動で入力します。
 - **確認入力欄**: 「もう一度入力」の欄は、名称で判断して同じ値を入れます。
 - **保存と上書き**: 手動ログインで入力した値を、メモリ上だけで一時的に覚えます。ログインが終わると「保存内容を確認」ボタンが出ます。確認画面で内容を見てから保存します。既存の項目がある場合は上書きになり、メモ・TOTP・自分で作ったカスタムフィールドは残します。
+- **会員登録（`browser_register_account`）**: 欄の一覧と、ページに書かれた制限（文字種・文字数・規則の文章）を AI に渡し、AI から値をもらって入力します。パスワードはサーバーが作り、入力する前に Bitwarden へ「（未確認）」として保存します。AI はパスワードを見ません。送信は AI が行い、完了を確かめたら `confirm` で「（未確認）」を外します。入力後にページが出したエラー文も AI に返し、直してもらいます。
+- **2段階認証コード（`--allow-totp`）**: パスワードが受け付けられた後に認証アプリのコード欄が出たら、パスワード管理アプリからコードを取り出して 1 回だけ入力します。SMS やメールで届くコードは対象外です。
+- **利用記録**: 自動ログイン・2段階認証・引き継ぎ・保存・会員登録の出来事を、索引と同じフォルダの `playwright-usage-log.jsonl` に残します。値は記録しません。`usage-log` で見られます。
 - **再同期（`sync_credentials`）**: 項目を追加した直後でも、AI から呼ぶだけで索引を更新できます。
 - **解錠**: Bitwarden がロック中なら、macOS の入力ダイアログで解錠します。一時セッションキーだけを Keychain に保存します。
 
@@ -98,6 +101,8 @@ MCP クライアント (stdio / Streamable HTTP)
 - **AI への相談**: 欄を特定できないときは、番号付きの欄の一覧と値の名前だけを AI に渡し、対応を答えてもらいます。
 - **エラーの報告**: ログイン後にエラーが見えたら、AI が `report_login_failure` で項目を止めます。
 - **引き継ぎ中の保護**: 遠隔の引き継ぎ中は、AI のブラウザ操作を読み取りも含めて拒否します。終わったら、ページのパスワード欄を空にしてから AI に返します。
+- **引き継ぐ前の読み直し（`--handoff-reload`、既定で有効）**: AI がコードを実行したページなら、遠隔の引き継ぎの前に同じ URL を開き直し、仕込まれたスクリプトを消します。そのコードが開いたタブは閉じます。
+- **秘密の保護（`--protect-secrets`、既定で有効）**: どれかのタブにパスワードがある間の `browser_evaluate`、パスワードが見えている状態のスクリーンショット、パスワード欄への `browser_type` / `browser_fill_form` / `browser_press_key` / `browser_drop`、伏せ字を通らないファイル出力（`filename`）を拒否します。入力先を確かめられない指定（ref 以外の書き方）も拒否します。AI がコードを実行したページは、自動ログインや会員登録の前に開き直し、そのコードが開いたタブを閉じます。
 
 ### 共有ブラウザ Streamable HTTP モード（`--http-port`）
 - Bearer 認証付きの HTTP MCP サーバーとして起動します（`--api-key-file` はホットリロード対応）。
@@ -108,14 +113,16 @@ MCP クライアント (stdio / Streamable HTTP)
 
 ## 危険になりうるオプション
 
-どれも既定では無効です。意味を理解した上で有効にしてください。
+どれも既定では無効です（下の2つは、既定で有効な保護を外すオプションです）。意味を理解した上で使ってください。
 
 | オプション | できるようになること | 危険 |
 | --- | --- | --- |
 | `--handoff-prefill local` | 手動ログインに切り替わるとき、手元の窓に保存値を入力して渡す（送信はしない） | 手元の画面でサイトの「パスワードを表示」を押すと見える |
 | `--handoff-prefill all` | スマホへの引き継ぎでも入力して渡す | **URL を知る人は、CAPTCHA を解くだけでログインできる** |
 | `--allow-unsafe-code` | `browser_run_code_unsafe`（このマシンで任意のコードを実行）を公開 | AI がシェルと同等の権限を持つ。他の安全装置も回避できる |
+| `--allow-totp` | 自動ログインで 2 段階認証コードも入力する | **パスワード管理アプリを使える者は、2 段階認証も通れる**。2 要素目の意味が薄れる |
 | `--remote-tunnel cloudflare` | ワンタイム URL をインターネットに公開 | URL が漏れると誰でも開ける。Tailscale Serve を推奨 |
+| `--protect-secrets off` / `--handoff-reload off` | 既定で有効な保護を外す | AI がページ経由でパスワードを読み出せる余地が戻る |
 
 入力して渡す場合でも、拒否された項目と回数の上限に達した項目には ID だけを入れます。欄を特定できないときは何も入れません。
 
@@ -203,8 +210,9 @@ await startMcpServer({
 | `browser_auto_login` | 保存済みの情報でログインする。できなければ人に引き継ぐ | `id?`, `pick?`, `fields?`（「Login fields need your help」と言われた後だけ）, `waitTimeoutSeconds?` |
 | `report_login_failure` | ログインエラーが出た項目を止める（解除はできない） | `message?` |
 | `sync_credentials` | Bitwarden / 1Password から索引を作り直す | `provider?`, `folder?`, `vault?`, `waitTimeoutSeconds?` |
+| `browser_register_account` | 会員登録。パスワードはサーバーが作って保存し、送信は AI が行う | 引数なし（欄の一覧）→ `fields`, `loginId?`, `passwordRules?`, `newPassword?` → `confirm: true` |
 
-`browser_auto_login`、`report_login_failure`、`sync_credentials` は `--credentials-file` を指定したときだけ公開します。サーバーは MCP の `instructions` で、この流れを AI に案内します。
+`browser_auto_login`、`report_login_failure`、`sync_credentials` は `--credentials-file` を指定したときだけ公開します。`browser_register_account` は、さらに Bitwarden CLI があるときだけ公開します。サーバーは MCP の `instructions` で、この流れを AI に案内します。
 
 ---
 
@@ -217,8 +225,9 @@ await startMcpServer({
 - 確認していない内容を、パスワード管理アプリに保存しません。
 
 **守れないこと**
-- **このサーバーは完全な防壁ではありません。** `browser_evaluate` は値を加工して読み出せます。信頼できる AI クライアントだけを接続してください。
-- AI が事前にページへ仕込んだスクリプトは、引き継ぎ中も動きます。
+- **このサーバーは完全な防壁ではありません。** 信頼できる AI クライアントだけを接続してください。
+- 手元の窓への引き継ぎと読み直しの後も、Service Worker は残ります。読み直すと、入力途中の内容や SPA の状態は消えます。
+- `browser_evaluate` で値を入れること（パスワード欄が空のとき）までは止めません。
 - パスワード欄のないページへ移る拒否は検出できません。8 秒以上フォームが残る遅いログインは、拒否と数えます（`reset-login-guard` で解除）。
 - AI がこのサーバー以外のシェルやブラウザを持つ場合、ワンタイム URL を開けます。
 
@@ -244,6 +253,7 @@ await startMcpServer({
 | `clear-1password-token` | macOS Keychain の `OP_SERVICE_ACCOUNT_TOKEN` を削除 |
 | `save-storage <url>` | 対話ブラウザ（`playwright codegen`）を開き Cookie / `localStorage` を事前保存 |
 | `reset-login-guard [<項目名または id>]` | 自動ログインの停止を解除（項目指定または全件。`--credentials-file <path>`、省略時は CLI の既定の索引） |
+| `usage-log [--tail <n>]` | 利用記録を表示（既定は最新 50 件。`--credentials-file <path>`） |
 
 ### サーバーオプション
 
@@ -253,6 +263,9 @@ await startMcpServer({
 | `--credentials-file <path>` | パスワード非保存のインデックス JSON を指定して `browser_auto_login` / `sync_credentials` を有効化 |
 | `--handoff-prefill <off\|local\|all>` | 手動ログインに保存値を入力して渡す範囲（既定: `off`）。[危険になりうるオプション](#危険になりうるオプション) を参照 |
 | `--allow-unsafe-code` | `browser_run_code_unsafe` を公開（既定: 無効）。[危険になりうるオプション](#危険になりうるオプション) を参照 |
+| `--allow-totp` | 2 段階認証コードを自動入力（既定: 無効）。[危険になりうるオプション](#危険になりうるオプション) を参照 |
+| `--handoff-reload <on\|off>` | 遠隔の引き継ぎの前にページを開き直す（既定: `on`） |
+| `--protect-secrets <on\|off>` | パスワードを読み出しうる AI の操作を拒否する（既定: `on`） |
 | `--bitwarden-file <path>` | `--credentials-file` の後方互換エイリアス |
 | `--bitwarden-folder <name>` | サーバー稼働中の `sync_credentials`・手動ログイン保存先となる既定 Bitwarden フォルダ名 |
 | `--1password-vault <name>` | サーバー稼働中の `sync_credentials` 対象となる既定 1Password Vault 名 |
@@ -296,6 +309,8 @@ await startMcpServer({
 | `PLAYWRIGHT_NOTIFY_WEBHOOK` | `--notify-webhook` の既定 URL |
 | `PLAYWRIGHT_HANDOFF_PREFILL` | `--handoff-prefill` の既定値（`off` / `local` / `all`） |
 | `PLAYWRIGHT_ALLOW_UNSAFE_CODE` | `1` にすると `--allow-unsafe-code` と同じ |
+| `PLAYWRIGHT_ALLOW_TOTP` | `1` にすると `--allow-totp` と同じ |
+| `PLAYWRIGHT_HANDOFF_RELOAD` / `PLAYWRIGHT_PROTECT_SECRETS` | `--handoff-reload` / `--protect-secrets` の既定値（`on` / `off`） |
 | `PLAYWRIGHT_NO_STARTUP_UNLOCK` | `1` にすると起動時 Bitwarden アンロック確認をスキップ |
 | `BITWARDEN_FOLDER_NAME` / `BW_BIN` / `BW_SESSION` | Bitwarden 対象フォルダ（`sync-bitwarden`・`sync_credentials`・手動保存の既定値）・バイナリパス・セッションキー |
 | `ONEPASSWORD_VAULT` / `OP_BIN` / `OP_SERVICE_ACCOUNT_TOKEN` | 1Password 対象 Vault（`sync-1password`・`sync_credentials` の既定値）・バイナリパス・Service Account トークン |

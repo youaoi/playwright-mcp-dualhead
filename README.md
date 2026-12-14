@@ -90,6 +90,9 @@ MCP client (stdio / Streamable HTTP)
 - **Forms with three or more fields**: When you save from a manual login, the fields that were filled (names only, no values) are recorded in `mcp_form`. Extra values such as a company ID are stored in hidden custom fields. They are filled in automatically from the next time.
 - **Confirmation fields**: "Re-enter password" fields are identified by their name and filled with the same value.
 - **Saving and overwriting**: Values typed during a manual login are remembered in memory only. When the login finishes, a "Review saved content" button appears. You check the content on a confirmation screen before saving. An existing item is overwritten, but notes, TOTP, and custom fields you created are kept.
+- **Account registration (`browser_register_account`)**: Passes the list of fields and the page's restrictions (character types, length, rule text) to the AI, which returns the values to type. The server generates the password and saves it to Bitwarden as "(unconfirmed)" before typing. The AI never sees the password. The AI submits the form, and once it confirms success, calls `confirm` to remove "(unconfirmed)". Error text the page shows after typing is returned to the AI so it can fix the input.
+- **Two-factor codes (`--allow-totp`)**: When an authenticator code field appears after the password is accepted, the code is taken from the password manager and typed once. SMS and email codes are not covered.
+- **Usage log**: Records auto-login, 2FA, handoff, save, and registration events in `playwright-usage-log.jsonl` in the same folder as the index. No values are recorded. View it with `usage-log`.
 - **Re-sync (`sync_credentials`)**: Updates the index from the AI right after you add an item.
 - **Unlock**: If Bitwarden is locked, it is unlocked through a macOS input dialog. Only a temporary session key is stored in the Keychain.
 
@@ -98,6 +101,8 @@ MCP client (stdio / Streamable HTTP)
 - **Asking the AI**: When a field can't be identified, only a numbered list of fields and value names is given to the AI, and it answers what to do.
 - **Error reporting**: If an error is visible after login, the AI stops the item with `report_login_failure`.
 - **Protection during handoff**: During a remote handoff, AI browser operations are rejected, including reads. When finished, password fields on the page are cleared before control goes back to the AI.
+- **Reload before handoff (`--handoff-reload`, on by default)**: If the AI ran code in the page, the same URL is reopened before a remote handoff, removing any planted scripts, and tabs that code opened are closed.
+- **Secret protection (`--protect-secrets`, on by default)**: Rejects `browser_evaluate` while any tab holds a password, screenshots while a password is visible, `browser_type` / `browser_fill_form` / `browser_press_key` / `browser_drop` into password fields, and file output (`filename`) that does not pass through masking. Targets that cannot be checked (anything but a snapshot ref) are refused too. Pages where the AI ran code are reopened before auto-login or registration, and tabs that code opened are closed.
 
 ### Shared Browser Streamable HTTP Mode (`--http-port`)
 - Starts as an HTTP MCP server with Bearer authentication (`--api-key-file` supports hot reload).
@@ -108,14 +113,16 @@ MCP client (stdio / Streamable HTTP)
 
 ## Risky Options
 
-All of these are disabled by default. Enable them only after you understand what they do.
+All of these are disabled by default (the last row's two options turn off protections that are on by default). Enable them only after you understand what they do.
 
 | Option | What it enables | Risk |
 | --- | --- | --- |
 | `--handoff-prefill local` | When switching to a manual login, the local window is pre-filled with saved values (not submitted) | Visible if someone clicks the site's "Show password" on the local screen |
 | `--handoff-prefill all` | Pre-fills during phone handoffs too | **Anyone who knows the URL can log in just by solving the CAPTCHA** |
 | `--allow-unsafe-code` | Exposes `browser_run_code_unsafe` (runs arbitrary code on this machine) | The AI gets shell-equivalent privileges. It can also bypass the other safety guards |
+| `--allow-totp` | Enters the 2FA code during auto-login | **Anyone who can use the password manager can also pass 2FA. The second factor loses most of its value** |
 | `--remote-tunnel cloudflare` | Exposes the one-time URL to the internet | Anyone can open it if the URL leaks. Tailscale Serve is recommended |
+| `--protect-secrets off` / `--handoff-reload off` | Turns off the protections that are on by default | The AI can again read passwords through the page |
 
 Even when pre-filling, items that were rejected and items that reached the retry limit get only their ID. If the field can't be identified, nothing is filled in.
 
@@ -203,8 +210,9 @@ In addition to the standard `@playwright/mcp` tools (except `browser_run_code_un
 | `browser_auto_login` | Logs in with saved details. Hands off to a human if that fails | `id?`, `pick?`, `fields?` (only after being told "Login fields need your help"), `waitTimeoutSeconds?` |
 | `report_login_failure` | Stops an item that shows a login error (cannot be lifted) | `message?` |
 | `sync_credentials` | Rebuilds the index from Bitwarden / 1Password | `provider?`, `folder?`, `vault?`, `waitTimeoutSeconds?` |
+| `browser_register_account` | Account registration. The server generates and saves the password, and the AI submits | No arguments (lists fields) → `fields`, `loginId?`, `passwordRules?`, `newPassword?` → `confirm: true` |
 
-`browser_auto_login`, `report_login_failure`, and `sync_credentials` are exposed only when `--credentials-file` is specified. The server guides the AI through this flow via the MCP `instructions`.
+`browser_auto_login`, `report_login_failure`, and `sync_credentials` are exposed only when `--credentials-file` is specified. `browser_register_account` is also exposed only when the Bitwarden CLI is available. The server guides the AI through this flow via the MCP `instructions`.
 
 ---
 
@@ -217,8 +225,9 @@ In addition to the standard `@playwright/mcp` tools (except `browser_run_code_un
 - Unconfirmed content is not saved to the password manager.
 
 **What it doesn't protect**
-- **This server is not a complete barrier.** `browser_evaluate` can read values after transforming them. Connect only AI clients you trust.
-- Scripts the AI planted on the page in advance keep running during a handoff.
+- **This server is not a complete barrier.** Connect only AI clients you trust.
+- After a handoff to the local window and a reload, Service Workers remain. Reloading clears in-progress input and SPA state.
+- `browser_evaluate` cannot be stopped from writing a value into a field (when the password field is empty).
 - A rejection that moves to a page without a password field can't be detected. A login where the form stays for more than 8 seconds is counted as a rejection (clear it with `reset-login-guard`).
 - If the AI has a shell or browser outside this server, it can open the one-time URL.
 
@@ -244,6 +253,7 @@ In addition to the standard `@playwright/mcp` tools (except `browser_run_code_un
 | `clear-1password-token` | Deletes `OP_SERVICE_ACCOUNT_TOKEN` from the macOS Keychain |
 | `save-storage <url>` | Opens an interactive browser (`playwright codegen`) and saves cookies / `localStorage` in advance |
 | `reset-login-guard [<item name or id>]` | Lifts the auto-login stop for one item or all items (`--credentials-file <path>`; defaults to the CLI's default index if omitted) |
+| `usage-log [--tail <n>]` | Shows the usage log (latest 50 by default; `--credentials-file <path>`) |
 
 ### Server Options
 
@@ -253,6 +263,9 @@ In addition to the standard `@playwright/mcp` tools (except `browser_run_code_un
 | `--credentials-file <path>` | Enables `browser_auto_login` / `sync_credentials` by specifying a password-free index JSON |
 | `--handoff-prefill <off\|local\|all>` | Scope in which saved values are pre-filled for manual logins (default: `off`). See [Risky Options](#risky-options) |
 | `--allow-unsafe-code` | Exposes `browser_run_code_unsafe` (default: disabled). See [Risky Options](#risky-options) |
+| `--allow-totp` | Auto-fills 2FA codes (default: disabled). See [Risky Options](#risky-options) |
+| `--handoff-reload <on\|off>` | Reloads the page before a remote handoff (default: `on`) |
+| `--protect-secrets <on\|off>` | Rejects AI operations that could read out passwords (default: `on`) |
 | `--bitwarden-file <path>` | Backward-compatible alias for `--credentials-file` |
 | `--bitwarden-folder <name>` | Default Bitwarden folder used by `sync_credentials` while the server runs, and as the save target for manual logins |
 | `--1password-vault <name>` | Default 1Password vault used by `sync_credentials` while the server runs |
@@ -296,6 +309,8 @@ In addition to the standard `@playwright/mcp` tools (except `browser_run_code_un
 | `PLAYWRIGHT_NOTIFY_WEBHOOK` | Default URL for `--notify-webhook` |
 | `PLAYWRIGHT_HANDOFF_PREFILL` | Default for `--handoff-prefill` (`off` / `local` / `all`) |
 | `PLAYWRIGHT_ALLOW_UNSAFE_CODE` | Setting this to `1` is the same as `--allow-unsafe-code` |
+| `PLAYWRIGHT_ALLOW_TOTP` | Setting this to `1` is the same as `--allow-totp` |
+| `PLAYWRIGHT_HANDOFF_RELOAD` / `PLAYWRIGHT_PROTECT_SECRETS` | Defaults for `--handoff-reload` / `--protect-secrets` (`on` / `off`) |
 | `PLAYWRIGHT_NO_STARTUP_UNLOCK` | Setting this to `1` skips the Bitwarden unlock prompt at startup |
 | `BITWARDEN_FOLDER_NAME` / `BW_BIN` / `BW_SESSION` | Bitwarden target folder (default for `sync-bitwarden`, `sync_credentials`, and manual saves) / binary path / session key |
 | `ONEPASSWORD_VAULT` / `OP_BIN` / `OP_SERVICE_ACCOUNT_TOKEN` | 1Password target vault (default for `sync-1password` and `sync_credentials`) / binary path / Service Account token |
