@@ -790,9 +790,17 @@ async function totpWasRejected(page) {
  * After an accepted password: fill the authenticator code once, if the item has
  * one and the page asks for it. Never sent twice for the same login.
  */
-async function completeTotpStep(page, entry, resolveTotp, outcome) {
+const TOTP_REDACT_MS = 5 * 60 * 1000;
+
+async function completeTotpStep(page, entry, resolveTotp, outcome, guard) {
   const input = await waitForTotpInput(page);
   if (!input) return outcome;
+  // Only on the item's own site: a redirect elsewhere must not receive the code.
+  const ownSite = () => findMatchingEntries([entry], page.url()).length > 0;
+  const blocked = guard?.totpBlocked?.(entry);
+  if (!ownSite() || blocked) {
+    return { ok: false, reason: 'challenge', message: `Password accepted for "${entry.name}", but the 2FA code is left to the user (${blocked || `the page is not on the item's site: ${page.url()}`}).` };
+  }
   if (await detectChallenge(page).catch(() => false)) {
     return { ok: false, reason: 'challenge', message: `Password accepted for "${entry.name}", but a verification/CAPTCHA challenge appeared on ${page.url()}.` };
   }
@@ -802,13 +810,20 @@ async function completeTotpStep(page, entry, resolveTotp, outcome) {
   } catch (err) {
     return { ok: false, reason: 'challenge', message: `Password accepted for "${entry.name}", but the 2FA code could not be read (${err.message}).` };
   }
-  rememberPassword(code);
-  const typed = await input.fill(code, { timeout: 3000 }).then(() => true).catch(() => false);
+  rememberPassword(code, { ttlMs: TOTP_REDACT_MS });
+  const origin = new URL(page.url()).origin;
+  const typed =
+    ownSite() &&
+    (await input
+      .evaluate((el, expected) => window.location.origin === expected, origin, { timeout: 2000 })
+      .catch(() => false)) &&
+    (await input.fill(code, { timeout: 3000 }).then(() => true).catch(() => false));
   if (!typed) {
     return { ok: false, reason: 'challenge', message: `Password accepted for "${entry.name}", but the 2FA code could not be typed on ${page.url()}.` };
   }
   await submitFrom(page, input);
   if (await totpWasRejected(page).catch(() => false)) {
+    guard?.rejectTotp?.(entry);
     await page.locator('input[data-mcp-totp]').fill('', { timeout: 1000 }).catch(() => {});
     return {
       ok: false,
@@ -823,7 +838,7 @@ async function completeTotpStep(page, entry, resolveTotp, outcome) {
 async function finishLogin(page, entry, guard, submitted, message, resolveTotp) {
   const outcome = await settleSubmission(page, entry, guard, submitted, message);
   if (!outcome.ok || !resolveTotp || !entry.hasTotp) return outcome;
-  return completeTotpStep(page, entry, resolveTotp, outcome);
+  return completeTotpStep(page, entry, resolveTotp, outcome, guard);
 }
 
 function guardError(reason) {

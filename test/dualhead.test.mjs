@@ -37,7 +37,7 @@ import {
   scaleNormalizedPoint,
   startRemoteHandoff,
 } from '../src/remote-handoff.mjs';
-import { redactText, redactToolResult, watchPassword } from '../src/redact.mjs';
+import { redactText, redactToolResult, rememberPassword, watchPassword } from '../src/redact.mjs';
 import { createLoginGuard, loginGuardPath, resetLoginGuard } from '../src/login-guard.mjs';
 import { renderSavePreviewHtml } from '../src/save-preview.mjs';
 import { getMessages } from '../src/i18n.mjs';
@@ -2315,7 +2315,7 @@ const TOTP_PAGE = (label) => `<p>${label}</p><form onsubmit="event.preventDefaul
 
 test('the 2FA code is filled once after an accepted password, only when allowed', async () => {
   const pages = { '/login': TOTP_LOGIN, '/otp': TOTP_PAGE('認証アプリのコードを入力'), '/home': '<p>home</p>' };
-  const entry = { ...GUARDED, hasTotp: true };
+  const entry = { ...GUARDED, hosts: ['totp.example'], hasTotp: true };
   const run = async (options, code = '123456', site = pages) => {
     let asked = 0;
     let result;
@@ -2344,7 +2344,7 @@ test('the 2FA code is filled once after an accepted password, only when allowed'
 
   for (const [label, options, site] of [
     ['not allowed', {}, pages],
-    ['no secret in the item', { allow: true, entry: GUARDED }, pages],
+    ['no secret in the item', { allow: true, entry: { ...GUARDED, hosts: ['totp.example'] } }, pages],
     ['code sent by SMS', { allow: true }, { ...pages, '/otp': TOTP_PAGE('SMSで届いたコードを入力') }],
   ]) {
     const left = await run(options, '123456', site);
@@ -2378,11 +2378,17 @@ test('generated passwords follow the page and never fall below the floor', () =>
     assert.match(alnum, /^[A-Za-z0-9]{16}$/);
     assert.match(generatePassword({ allowedSymbols: '#', symbol: true, forbidden: 'lI1O0' }), /^[^lI1O0]*#[^lI1O0]*$|^[^lI1O0]*$/);
     assert.ok(generatePassword({ minLength: 4 }).length >= 12);
-    assert.equal(generatePassword({ maxLength: 10 }).length, 10);
+    // Rules from the AI cannot go below the floor; only the input's own maxlength can.
+    assert.equal(generatePassword({ maxLength: 8 }).length, 12);
+    assert.equal(generatePassword({}, [{ maxlength: 10 }]).length, 10);
   }
   assert.throws(() => generatePassword({ digit: false }), /digits/);
-  assert.throws(() => generatePassword({ maxLength: 6 }), /too short/);
+  assert.throws(() => generatePassword({}, [{ maxlength: 6 }]), /too short/);
   assert.throws(() => generatePassword({ upper: false, lower: false }), /letters/);
+  assert.throws(() => generatePassword({ symbol: false, forbidden: 'bcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ023456789' }), /too few/);
+  const started = Date.now();
+  assert.throws(() => generatePassword({}, [{ minlength: 40, maxlength: 40, pattern: '(.*.*)*!' }]), /too complex/);
+  assert.ok(Date.now() - started < 2000);
 });
 
 const SIGNUP = `<form onsubmit="event.preventDefault(); document.title = 'sent'">
@@ -2465,10 +2471,18 @@ test('sign-up: the AI gets the inputs and rules, never the password, and nothing
       assert.notEqual(bw.items()[0].login.password, item.login.password);
       assert.notEqual(await (await call('browser_evaluate', { function: '() => document.title' })).text.includes('sent'), true);
 
+      // Once the form was sent, the saved password may belong to a real account: never changed, a new item instead.
+      const kept = bw.items()[0].login.password;
+      await call('browser_navigate', { url: `${origin}/signup` });
+      await call('browser_register_account');
+      await fill('タロウ', { newPassword: true });
+      assert.equal(bw.items().length, 2);
+      assert.equal(bw.items()[0].login.password, kept);
+
       const confirmed = await call('browser_register_account', { confirm: true });
       assert.match(confirmed.text, /confirmed/);
-      assert.equal(bw.items()[0].name, '127.0.0.1');
-      assert.match(bw.items()[0].notes, /confirmed the account/);
+      assert.equal(bw.items()[1].name, '127.0.0.1');
+      assert.match(bw.items()[1].notes, /confirmed the account/);
     });
   } finally {
     delete process.env.FAKE_BW_FAIL_CREATE;
@@ -2499,5 +2513,64 @@ test('the usage log records what was done and where, never a value', async () =>
     assert.doesNotMatch(fs.readFileSync(`${log.path}.1`, 'utf8'), /never/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('protection covers every tab, hidden copies, key names and unreadable targets', async () => {
+  rememberPassword('pw-hidden-123');
+  const pages = {
+    '/filled': FILLED,
+    '/empty': '<input type="password" name="p"><label>Password <input name="q"></label>',
+    '/confirm': '<form><input type="hidden" name="password" value="pw-hidden-123"><button>登録</button></form>',
+  };
+  await withMcp(pages, {}, async ({ call, origin }) => {
+    await call('browser_navigate', { url: `${origin}/filled` });
+    await call('browser_tabs', { action: 'new' });
+    await call('browser_navigate', { url: `${origin}/empty` });
+    assert.equal((await call('browser_evaluate', { function: '() => 1' })).isError, true);
+    await call('browser_tabs', { action: 'close', index: 0 });
+
+    await call('browser_click', { target: 'input[name="p"]' });
+    for (const key of ['KeyA', 'Shift+KeyA', 'ControlOrMeta+V']) {
+      assert.equal((await call('browser_press_key', { key })).isError, true, key);
+    }
+    assert.notEqual((await call('browser_press_key', { key: 'Shift+Tab' })).isError, true);
+    const unreadable = await call('browser_type', { target: "getByLabel('Password')", text: 'x' });
+    assert.equal(unreadable.isError, true);
+    assert.match(unreadable.text, /could not be checked/);
+
+    await call('browser_navigate', { url: `${origin}/confirm` });
+    assert.equal((await call('browser_evaluate', { function: '() => 1' })).isError, true);
+  });
+});
+
+test('auto-login closes tabs opened by code the AI ran', async () => {
+  await withMcp({ '/login': ACCEPTING }, {}, async ({ call, origin }) => {
+    await call('browser_navigate', { url: `${origin}/login` });
+    await call('browser_evaluate', { function: '() => { window.open(location.href); return "opened"; }' });
+    await call('browser_tabs', { action: 'select', index: 0 });
+    assert.match((await call('browser_tabs', { action: 'list' })).text, /- 1:/);
+    assert.match((await call('browser_auto_login')).text, /Auto-login/);
+    assert.doesNotMatch((await call('browser_tabs', { action: 'list' })).text, /- 1:/);
+  });
+});
+
+test('a refused 2FA code is not filled again on the next login', async () => {
+  const { guard, cleanup } = tempGuard();
+  try {
+    const pages = { '/login': TOTP_LOGIN, '/otp': TOTP_PAGE('認証アプリのコード') };
+    const entry = { ...GUARDED, hosts: ['totp.example'], hasTotp: true };
+    let asked = 0;
+    const resolveTotp = async () => { asked += 1; return '000000'; };
+    for (const expected of ['totp_rejected', 'challenge']) {
+      await withSite(pages, async (page) => {
+        await page.goto('https://totp.example/login');
+        const outcome = await performAutoLogin(page, entry, { guard, resolvePassword: async () => 'pw-totp-2', resolveTotp });
+        assert.equal(outcome.reason, expected);
+      });
+    }
+    assert.equal(asked, 1);
+  } finally {
+    cleanup();
   }
 });

@@ -4,6 +4,7 @@
  * manager before it is typed, and never shown to the AI.
  */
 import crypto from 'node:crypto';
+import vm from 'node:vm';
 import { settleWithin } from './auto-login.mjs';
 
 const MAX_INPUTS = 40;
@@ -15,6 +16,7 @@ const SETTLE_AFTER_BLUR_MS = 800;
 export const NEW_PASSWORD = 'new_password';
 export const DEFAULT_PASSWORD_LENGTH = 20;
 export const MIN_PASSWORD_LENGTH = 12;
+export const MAX_PASSWORD_LENGTH = 64;
 export const DEFAULT_SYMBOLS = '-_!@';
 
 /**
@@ -64,7 +66,6 @@ function collectRegistrationInputs({ mark, maxInputs, textLimit, ruleLimit }) {
     return {
       input: index + 1,
       type,
-      secret: masked,
       name: clip(el.getAttribute('name')).slice(0, 60),
       autocomplete: clip(el.getAttribute('autocomplete')).slice(0, 60),
       inputmode: clip(el.getAttribute('inputmode')).slice(0, 20),
@@ -72,6 +73,12 @@ function collectRegistrationInputs({ mark, maxInputs, textLimit, ruleLimit }) {
       minlength: el.minLength > 0 ? el.minLength : null,
       maxlength: el.maxLength > 0 ? el.maxLength : null,
       pattern: el.getAttribute('pattern') ? String(el.getAttribute('pattern')).slice(0, textLimit) : null,
+      // Shown as text by a "show password" toggle, but still a password input.
+      secret:
+        masked ||
+        Boolean(el.__mcpWasPassword) ||
+        el.hasAttribute('data-mcp-secret') ||
+        /^(new|current)-password$/i.test(el.getAttribute('autocomplete') || ''),
       label,
       placeholder: clip(el.getAttribute('placeholder')),
       title: clip(el.getAttribute('title')),
@@ -173,6 +180,17 @@ function toPattern(pattern) {
   }
 }
 
+const PATTERN_LIMIT_MS = 50;
+
+/** A page's pattern runs with a time limit: a hostile one must not freeze the server. */
+function matchesWithin(re, value) {
+  try {
+    return vm.runInNewContext('re.test(value)', { re, value }, { timeout: PATTERN_LIMIT_MS });
+  } catch {
+    throw new Error('The page\'s pattern is too complex to check. Leave the password to the user.');
+  }
+}
+
 /**
  * Make a password that meets the rules the AI read from the page and the limits
  * of the inputs, but never weaker than our floor: at least 12 characters (fewer
@@ -180,13 +198,16 @@ function toPattern(pattern) {
  */
 export function generatePassword(rules = {}, inputs = []) {
   const numbers = (key) => inputs.map((i) => i[key]).filter((n) => Number.isInteger(n) && n > 0);
-  const ruleMax = Number.isInteger(rules.maxLength) && rules.maxLength > 0 ? rules.maxLength : null;
-  const maxAllowed = Math.min(...[ruleMax, ...numbers('maxlength')].filter(Boolean), Infinity);
-  const minNeeded = Math.max(MIN_PASSWORD_LENGTH, Number.isInteger(rules.minLength) ? rules.minLength : 0, ...numbers('minlength'));
-  const siteMin = Math.max(Number.isInteger(rules.minLength) ? rules.minLength : 0, ...numbers('minlength'), 1);
+  const ruleMax = Number.isInteger(rules.maxLength) && rules.maxLength > 0 ? rules.maxLength : Infinity;
+  // Only the input itself may push the length below our floor; rules passed by the AI may not.
+  const inputMax = Math.min(...numbers('maxlength'), Infinity);
+  const floor = Math.min(MIN_PASSWORD_LENGTH, inputMax);
+  const maxAllowed = Math.min(inputMax, Math.max(ruleMax, floor), MAX_PASSWORD_LENGTH);
+  const ruleMin = Number.isInteger(rules.minLength) ? Math.min(rules.minLength, MAX_PASSWORD_LENGTH) : 0;
+  const siteMin = Math.max(ruleMin, ...numbers('minlength'), 1);
   if (maxAllowed < siteMin) throw new Error(`The length rules contradict each other (at most ${maxAllowed}, at least ${siteMin}).`);
   if (maxAllowed < 8) throw new Error(`The site allows only ${maxAllowed} characters, too short for a safe password. Leave the password to the user.`);
-  const length = Math.min(maxAllowed, Math.max(DEFAULT_PASSWORD_LENGTH, minNeeded));
+  const length = Math.min(maxAllowed, Math.max(DEFAULT_PASSWORD_LENGTH, siteMin, floor));
 
   const forbidden = new Set(String(rules.forbidden || ''));
   const keep = (chars) => [...chars].filter((c) => !forbidden.has(c)).join('');
@@ -205,14 +226,18 @@ export function generatePassword(rules = {}, inputs = []) {
   }
   if (rules.symbol === true && !symbols) throw new Error('A symbol is required, but no allowed symbol is left.');
   if (classes.length > length) throw new Error('The password is too short to hold every required kind of character.');
+  const pool = classes.join('');
+  // A tiny alphabet would make the "generated" password guessable.
+  if (pool.length < 36 || (length < MIN_PASSWORD_LENGTH ? false : length * Math.log2(pool.length) < 64)) {
+    throw new Error('These rules leave too few possible passwords to be safe. Leave the password to the user.');
+  }
 
   const patterns = inputs.map((i) => toPattern(i.pattern)).filter(Boolean);
-  const pool = classes.join('');
   for (let attempt = 0; attempt < 200; attempt += 1) {
     const chars = classes.map(pick);
     while (chars.length < length) chars.push(pick(pool));
     const password = shuffle(chars).join('');
-    if (patterns.every((re) => re.test(password))) return password;
+    if (patterns.every((re) => matchesWithin(re, password))) return password;
   }
   // Symbols were our guess, not the page's rule: try without them.
   if (rules.symbol === undefined && symbols) return generatePassword({ ...rules, symbol: false }, inputs);

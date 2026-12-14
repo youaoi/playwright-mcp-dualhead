@@ -43,7 +43,7 @@ function recordFor(state, entry, now) {
   const record =
     stored && stored.version === version
       ? stored
-      : { name: entry.name, version, attempts: [], pendingAt: null, rejectedAt: null };
+      : { name: entry.name, version, attempts: [], pendingAt: null, rejectedAt: null, totpRejectedAt: null };
   record.attempts = record.attempts.filter((at) => now - at < WINDOW_MS);
   return record;
 }
@@ -101,6 +101,23 @@ export function createLoginGuard(statePath, { clock = Date.now } = {}) {
           record.pendingAt = now;
         }
         return reason;
+      });
+    },
+    /** Why the 2FA code must not be filled for this entry, or null. */
+    totpBlocked(entry) {
+      try {
+        const record = recordFor(readState(statePath), entry, clock());
+        return record.totpRejectedAt
+          ? `The site refused the 2FA code for "${entry.name}" at ${new Date(record.totpRejectedAt).toISOString()}; codes are not filled again until the item is edited or the guard is reset.`
+          : null;
+      } catch {
+        return unreadable();
+      }
+    },
+    rejectTotp(entry) {
+      update(entry, (record, now) => {
+        record.totpRejectedAt = now;
+        return null;
       });
     },
     finish(entry, { rejected = false } = {}) {

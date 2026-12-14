@@ -6,12 +6,15 @@ const PLACEHOLDER = '<secret>password</secret>';
 const MIN_LENGTH = 4;
 const EVALUATE_TIMEOUT_MS = 1000;
 
-const knownPasswords = new Set();
+// value -> time it stops being hidden (Infinity for passwords).
+const knownPasswords = new Map();
 const liveSources = new Set();
 
-export function rememberPassword(value) {
+/** Hide this value in every later tool result; short-lived values (2FA codes) can expire. */
+export function rememberPassword(value, { ttlMs = Infinity } = {}) {
   if (typeof value === 'string' && value.length >= MIN_LENGTH) {
-    knownPasswords.add(value);
+    const until = Date.now() + ttlMs;
+    knownPasswords.set(value, Math.max(knownPasswords.get(value) ?? 0, until));
   }
 }
 
@@ -28,7 +31,11 @@ export function watchPassword(getValue) {
 }
 
 function currentPasswords() {
-  const values = new Set(knownPasswords);
+  const now = Date.now();
+  for (const [value, until] of knownPasswords) {
+    if (until <= now) knownPasswords.delete(value);
+  }
+  const values = new Set(knownPasswords.keys());
   for (const getValue of liveSources) {
     const value = getValue();
     if (typeof value === 'string' && value.length >= MIN_LENGTH) values.add(value);
@@ -39,6 +46,12 @@ function currentPasswords() {
 /** Whether a password is known to this process (filled, captured or generated). */
 export function isKnownPassword(value) {
   return typeof value === 'string' && currentPasswords().has(value);
+}
+
+/** Whether the text contains a known password. */
+export function containsKnownPassword(text) {
+  const value = String(text || '');
+  return [...currentPasswords()].some((secret) => value.includes(secret));
 }
 
 export function hasKnownPasswords() {

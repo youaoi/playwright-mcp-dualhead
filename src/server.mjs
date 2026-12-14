@@ -25,6 +25,7 @@ import {
   clearSecretInputs,
   createPrefill,
   markSecretInputs,
+  settleWithin,
 } from './auto-login.mjs';
 import { createLoginGuard, loginGuardPath } from './login-guard.mjs';
 import { ensureBitwardenSessionOnStartup } from './providers/bitwarden.mjs';
@@ -57,10 +58,11 @@ import {
   readRegistrationState,
 } from './register.mjs';
 import {
+  cleanForSecrets,
   focusIsSecret,
+  isNavigationKey,
   isTainted,
-  markTainted,
-  reopenPage,
+  markAllTainted,
   secretsInPlay,
   secretsOnPage,
   targetIsSecret,
@@ -291,6 +293,9 @@ export function buildServerInstructions({ credentialsEnabled = false, handoffMod
     `1. Navigate with \`browser_navigate\`. ${loginStep}`,
     `2. ${handoffSummary}`,
     'Leave risky or ambiguous steps to the human with `handoff_to_human`.',
+    ...(credentialsEnabled
+      ? ['To create a new account, use `browser_register_account` (if listed): it makes and saves the password, so never type a password yourself.']
+      : []),
     '3. If `browser_auto_login` or `handoff_to_human` returns `### Remote Handoff Ready`, `### Remote Handoff In Progress`, or `### Human Handoff In Progress`: DO NOT poll in a loop. While a remote handoff is open, other browser tools are refused. Immediately reply to the user with the one-time URL verbatim (if provided), ask them to finish and tap "Done & Close", and wait for their reply.',
     '4. Once the user replies that they finished, call `handoff_to_human` once (or `browser_snapshot`) to confirm completion and continue automating the authenticated page.',
   ].join('\n');
@@ -377,19 +382,29 @@ async function checkSecretProtection(name, args, page) {
   if (args?.filename && FILE_OUTPUT_TOOLS.has(name) && (await secretsInPlay(page))) {
     return `\`${name}\` with \`filename\` writes the output to disk without hiding passwords. Call it without \`filename\` to get the text with passwords hidden.`;
   }
-  if (name === 'browser_evaluate' && (await secretsOnPage(page)).filled) {
-    return 'A password input on this page holds a value, so running code in the page is not allowed (it could read the password). Use browser_snapshot to read the page, or call it again once the password field is empty or the page has moved on.';
+  if (name === 'browser_evaluate') {
+    const found = await secretsOnPage(page);
+    if (found.filled || found.shown) {
+      return 'A password is held or shown in an open tab, so running code in the page is not allowed (it could read the password). Use browser_snapshot to read the page, or call it again once the password is gone (the field is empty or the page has moved on).';
+    }
   }
   if (name === 'browser_take_screenshot' && (await secretsOnPage(page)).shown) {
     return 'A password is shown as plain text on this page, so a screenshot would capture it. Hide it again (the "show password" toggle) or use browser_snapshot.';
   }
-  if (name === 'browser_type' && (await targetIsSecret(page, args?.target))) return NO_SECRET_TYPING;
-  if (name === 'browser_fill_form') {
-    for (const field of Array.isArray(args?.fields) ? args.fields : []) {
-      if (await targetIsSecret(page, field?.target)) return NO_SECRET_TYPING;
+  const targets =
+    name === 'browser_type' || name === 'browser_drop'
+      ? [args?.target]
+      : name === 'browser_fill_form'
+        ? (Array.isArray(args?.fields) ? args.fields : []).filter((f) => f?.type === 'textbox').map((f) => f?.target)
+        : [];
+  for (const target of targets) {
+    const secret = await targetIsSecret(page, target);
+    if (secret === true) return NO_SECRET_TYPING;
+    if (secret === null) {
+      return `The target ${JSON.stringify(String(target ?? ''))} could not be checked. Take a fresh browser_snapshot and pass the element's ref (e.g. "e5") as the target.`;
     }
   }
-  if (name === 'browser_press_key' && String(args?.key ?? '').length === 1 && (await focusIsSecret(page))) {
+  if (name === 'browser_press_key' && !isNavigationKey(args?.key) && (await focusIsSecret(page))) {
     return NO_SECRET_TYPING;
   }
   return null;
@@ -467,9 +482,10 @@ async function runHumanHandoff({
     try {
       if (targetUrl && page.url() !== targetUrl) {
         await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
-      } else if (remoteConfig.reload) {
-        // A fresh document, so nothing the AI planted watches the human type.
-        await reopenPage(page);
+      }
+      if (remoteConfig.reload && !(await cleanForSecrets(page))) {
+        // Code the AI ran could watch the human type; a fresh document drops it.
+        throw new Error('the page could not be loaded again to drop code the AI ran in it. Call `handoff_to_human` with `url` to start from a fresh page');
       }
       const prefilled = remotePrefill ? await remotePrefill(page).catch(() => null) : null;
       return await startRemoteHandoff({
@@ -849,6 +865,7 @@ async function createDualheadRuntime(options = {}) {
       : null;
   // Sign-ups in progress, by origin: the listed inputs, the password made, the saved item.
   const registrations = new Map();
+  let registerQueue = Promise.resolve();
   const bitwardenContext = {
     folderName: bitwardenFolder,
     jsonOutPath: resolvedCredentialsPath,
@@ -882,7 +899,9 @@ async function createDualheadRuntime(options = {}) {
 
     if (!Array.isArray(args.fields) || args.fields.length === 0) {
       // A page the AI ran code in could read what is typed next.
-      if (protecting && isTainted(page)) await reopenPage(page);
+      if (protecting && !(await cleanForSecrets(page))) {
+        throw new Error('The page could not be loaded again to drop code you ran in it. Navigate to the sign-up page again first.');
+      }
       const listing = await listRegistrationInputs(page);
       if (listing.inputs.length === 0) throw new Error('No inputs to fill were found on this page.');
       reg.listing = { ...listing, page: pageKey(page.url()) };
@@ -903,7 +922,8 @@ async function createDualheadRuntime(options = {}) {
     }
 
     const listing = reg.listing;
-    if (!listing || listing.page !== pageKey(page.url()) || (protecting && isTainted(page))) {
+    // Code run in this tab since the list was made could read what is typed: list (and load) again.
+    if (!listing || listing.page !== pageKey(page.url()) || (protecting && (isTainted(page) || !(await cleanForSecrets(page))))) {
       throw new Error('The input list is missing or out of date. Call `browser_register_account` without arguments first.');
     }
     const chosen = [];
@@ -930,8 +950,21 @@ async function createDualheadRuntime(options = {}) {
         : null);
     const username = loginField?.value ?? '';
 
+    // After the form was sent, the saved item may be the only copy of a real
+    // account's password: it is never changed then; a change makes a new item.
+    if (reg.itemId && reg.sent && (args.newPassword === true || username !== reg.username)) {
+      reg.itemId = null;
+      reg.password = null;
+      reg.sent = false;
+    }
     const passwordInputs = chosen.filter((c) => c.value === NEW_PASSWORD).map((c) => c.target);
     let passwordNote = '';
+    if (passwordInputs.length === 0 && reg.itemId && username && username !== reg.username) {
+      await updateBitwardenItemAsync({ ...bitwardenContext, itemId: reg.itemId, username }).catch((err) => {
+        throw new Error(`Updating the login ID in Bitwarden failed (${err.message}). Nothing was typed.`);
+      });
+      reg.username = username;
+    }
     if (passwordInputs.length > 0) {
       const makeNew = !reg.password || args.newPassword === true;
       let password = reg.password;
@@ -966,6 +999,17 @@ async function createDualheadRuntime(options = {}) {
       reg.password = password;
       reg.username = username;
       rememberPassword(password);
+      // Leaving this document (a submission) marks the item as possibly in use.
+      if (!reg.watching) {
+        reg.watching = true;
+        const onNavigate = (frame) => {
+          if (frame !== page.mainFrame()) return;
+          reg.sent = true;
+          reg.watching = false;
+          page.off('framenavigated', onNavigate);
+        };
+        page.on('framenavigated', onNavigate);
+      }
       passwordNote = `\nA new password was ${makeNew ? 'made and ' : ''}saved to Bitwarden as "${reg.itemName}" (not shown to you).`;
     }
 
@@ -976,16 +1020,34 @@ async function createDualheadRuntime(options = {}) {
     for (const { target, value } of chosen) {
       const locator = page.locator(target.selector);
       try {
+        // Checked again at the moment of typing; an open dialog counts as "no".
+        const passwordLike = await settleWithin(
+          locator.evaluate(
+            (el) =>
+              el.type === 'password' ||
+              (window.getComputedStyle(el).webkitTextSecurity || 'none') !== 'none' ||
+              Boolean(el.__mcpWasPassword) ||
+              el.hasAttribute('data-mcp-secret') ||
+              /^(new|current)-password$/i.test(el.getAttribute('autocomplete') || ''),
+            undefined,
+            { timeout: 2000 },
+          ),
+          3000,
+        );
+        if (passwordLike === null) {
+          problems.push(`${target.input}. the page did not answer (an open dialog?); left as it was`);
+          continue;
+        }
         if (value === NEW_PASSWORD) {
-          const stillPassword = await locator.evaluate(
-            (el) => el.type === 'password' || (window.getComputedStyle(el).webkitTextSecurity || 'none') !== 'none',
-          );
-          if (!stillPassword) {
-            problems.push(`${target.input}. no longer a password input; left empty`);
+          if (!passwordLike || new URL(page.url()).origin !== origin) {
+            problems.push(`${target.input}. no longer a password input on this site; left empty`);
             continue;
           }
           await locator.fill(reg.password, { timeout: 5000 });
-          await locator.evaluate((el) => el.setAttribute('data-mcp-secret', ''));
+          await settleWithin(locator.evaluate((el) => el.setAttribute('data-mcp-secret', '')), 3000);
+        } else if (passwordLike) {
+          problems.push(`${target.input}. this is a password input, so only "new_password" can go there; left as it was`);
+          continue;
         } else if (target.type === 'select') {
           await locator.selectOption({ label: value }, { timeout: 5000 }).catch(() => locator.selectOption(value, { timeout: 5000 }));
         } else {
@@ -1135,8 +1197,11 @@ async function createDualheadRuntime(options = {}) {
       }
 
       if (name === REGISTER_TOOL.name) {
+        // One at a time: two overlapping calls must not create two items.
+        const run = registerQueue.then(() => registerAccount(args));
+        registerQueue = run.catch(() => {});
         try {
-          return await registerAccount(args);
+          return await run;
         } catch (err) {
           return { content: [{ type: 'text', text: `### Error\n${err.message}` }], isError: true };
         }
@@ -1233,7 +1298,12 @@ async function createDualheadRuntime(options = {}) {
         }
 
         // Code the AI ran in this page could read what is typed next.
-        if (protecting && isTainted(page)) await reopenPage(page);
+        if (protecting && !(await cleanForSecrets(page))) {
+          return {
+            content: [{ type: 'text', text: '### Error\nCode you ran in the browser could read what is typed, and the page could not be loaded again to drop it. Navigate to the login page again, then call `browser_auto_login`.' }],
+            isError: true,
+          };
+        }
 
         const entries = loadCredentialEntries(resolvedCredentialsPath);
         const waitSec = args.waitTimeoutSeconds ?? defaultWaitTimeoutSeconds;
@@ -1437,7 +1507,7 @@ async function createDualheadRuntime(options = {}) {
           return { content: [{ type: 'text', text: `### Refused to protect a password\n${refusal}` }], isError: true };
         }
       }
-      if (name === 'browser_evaluate' || name === UNSAFE_CODE_TOOL) markTainted(ensureTracker().getActivePage());
+      if (name === 'browser_evaluate' || name === UNSAFE_CODE_TOOL) markAllTainted(ensureTracker().getActivePage());
 
       if (name === 'browser_tabs' && args?.action === 'select' && typeof args?.index === 'number') {
         ensureTracker().selectIndex(args.index);
