@@ -33,6 +33,7 @@ import {
   resolveEntryPassword,
   resolveEntryFieldInfo,
   resolveEntryFields,
+  resolveEntryTotp,
   resolveEntryUsername,
   saveCredentialToBitwardenAsync,
   syncCredentialsIndex,
@@ -683,6 +684,7 @@ async function createDualheadRuntime(options = {}) {
     handoffPrefill = 'off',
     handoffReload = true,
     protectSecrets = true,
+    allowTotp = false,
   } = options;
   const requestedPrefill = String(handoffPrefill || 'off').trim().toLowerCase();
   const prefillMode = PREFILL_MODES.includes(requestedPrefill) ? requestedPrefill : 'off';
@@ -1112,6 +1114,7 @@ async function createDualheadRuntime(options = {}) {
             resolvePassword: (entry) => resolveEntryPassword(entry, providerContext),
             resolveUsername: (entry) => resolveEntryUsername(entry, providerContext),
             resolveFields: async (entry) => fieldInfo?.values ?? resolveEntryFields(entry, providerContext),
+            ...(allowTotp ? { resolveTotp: (entry) => resolveEntryTotp(entry, providerContext) } : {}),
             guard: loginGuard,
             mapping,
           });
@@ -1144,6 +1147,9 @@ async function createDualheadRuntime(options = {}) {
         }
         if (outcome.ok) lastSubmission = { entry: selection.entry, page, at: Date.now() };
 
+        if (outcome.reason === 'totp_rejected') {
+          return manualLogin(outcome.message, { bannerReason: msg.defaultChallengeReason, withPassword: false });
+        }
         if (!outcome.ok && (outcome.reason === 'challenge' || outcome.reason === 'manual_handoff')) {
           // manual_handoff means the password could not be read; asking again would only prompt twice.
           const unreadable = outcome.reason === 'manual_handoff';

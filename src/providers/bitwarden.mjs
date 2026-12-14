@@ -143,6 +143,8 @@ export function buildBitwardenIndexEntries(items) {
       hosts,
       username: item.login.username || '',
       hasPassword: Boolean(item.login.password),
+      // Whether a 2FA secret exists; the secret itself never leaves Bitwarden.
+      ...(item.login.totp ? { hasTotp: true } : {}),
       revisionDate: item.revisionDate || null,
       creationDate: item.creationDate || null,
     });
@@ -883,6 +885,25 @@ export async function fetchBitwardenPassword(entry, context = {}) {
     throw new Error(`Bitwarden item "${entry?.name || lookup}" has no password.`);
   }
   return password;
+}
+
+/** The current 2FA code of one item (only with --allow-totp). */
+export async function fetchBitwardenTotp(entry, context = {}) {
+  const lookup = entry?.itemId || entry?.name;
+  const { lang = 'en', notify = true, interactiveUnlock = true, timeoutSeconds } = context;
+  const bwBin = findBwBinary();
+  const env = await ensureBitwardenEnvAsync({
+    bwBin,
+    itemLabel: entry?.name || lookup,
+    lang,
+    notify,
+    interactiveUnlock,
+    allowManualHandoff: true,
+    timeoutSeconds,
+  });
+  const code = (await runCliAsync(bwBin, ['get', 'totp', lookup], { env, timeout: 30000 })).trim();
+  if (!/^\d{6,8}$/.test(code)) throw new Error(`Bitwarden item "${entry?.name || lookup}" gave no 2FA code.`);
+  return code;
 }
 
 /** Fetch the custom field values of one item (only when a recorded form needs them). */

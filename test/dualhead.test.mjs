@@ -2302,3 +2302,62 @@ test('auto-login loads a page the AI ran code in again before typing', async () 
     });
   }
 });
+
+const TOTP_LOGIN = `<form onsubmit="event.preventDefault(); location.href = '/otp'">
+  <input name="user"><input type="password" name="password"><button type="submit">ログイン</button></form>`;
+const TOTP_PAGE = (label) => `<p>${label}</p><form onsubmit="event.preventDefault();
+  if (this.code.value === '123456') location.href = '/home'; else document.title = 'wrong ' + this.code.value;">
+  <input name="code" autocomplete="one-time-code" inputmode="numeric"><button type="submit">確認</button></form>`;
+
+test('the 2FA code is filled once after an accepted password, only when allowed', async () => {
+  const pages = { '/login': TOTP_LOGIN, '/otp': TOTP_PAGE('認証アプリのコードを入力'), '/home': '<p>home</p>' };
+  const entry = { ...GUARDED, hasTotp: true };
+  const run = async (options, code = '123456', site = pages) => {
+    let asked = 0;
+    let result;
+    await withSite(site, async (page) => {
+      await page.goto('https://totp.example/login');
+      result = await performAutoLogin(page, options.entry ?? entry, {
+        resolvePassword: async () => 'pw-totp-1',
+        ...(options.allow ? { resolveTotp: async () => { asked += 1; return code; } } : {}),
+      });
+      result.url = page.url();
+      result.title = await page.title();
+    });
+    return { ...result, asked };
+  };
+
+  const filled = await run({ allow: true });
+  assert.equal(filled.ok, true);
+  assert.match(filled.message, /2FA code was filled/);
+  assert.match(filled.url, /\/home$/);
+  assert.equal(filled.asked, 1);
+
+  const wrong = await run({ allow: true }, '000000');
+  assert.equal(wrong.reason, 'totp_rejected');
+  assert.equal(wrong.asked, 1);
+  assert.match(wrong.message, /not sent again/);
+
+  for (const [label, options, site] of [
+    ['not allowed', {}, pages],
+    ['no secret in the item', { allow: true, entry: GUARDED }, pages],
+    ['code sent by SMS', { allow: true }, { ...pages, '/otp': TOTP_PAGE('SMSで届いたコードを入力') }],
+  ]) {
+    const left = await run(options, '123456', site);
+    assert.equal(left.ok, true, label);
+    assert.match(left.url, /\/otp$/, label);
+    assert.equal(left.asked, 0, label);
+  }
+});
+
+test('the index records that a 2FA secret exists, never the secret', () => {
+  const [bw] = buildBitwardenIndexEntries([
+    { id: 'b1', type: 1, name: 'B', login: { username: 'u', password: 'p', totp: 'JBSWY3DPEHPK3PXP', uris: [{ uri: 'https://b.example' }] } },
+  ]);
+  const [op] = buildOnePasswordIndexEntries([
+    { id: 'o1', category: 'LOGIN', title: 'O', urls: [{ href: 'https://o.example' }], fields: [{ id: 'one', type: 'OTP', value: 'otpauth://totp/x?secret=JBSWY3DPEHPK3PXP' }] },
+  ]);
+  assert.equal(bw.hasTotp, true);
+  assert.equal(op.hasTotp, true);
+  assert.doesNotMatch(JSON.stringify([bw, op]), /JBSWY3DPEHPK3PXP/);
+});

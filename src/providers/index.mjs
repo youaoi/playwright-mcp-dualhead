@@ -1,9 +1,10 @@
-import { DEFAULT_OP_VAULT, fetchOnePasswordPassword, syncOnePasswordAsync } from './1password.mjs';
+import { DEFAULT_OP_VAULT, fetchOnePasswordPassword, fetchOnePasswordTotp, syncOnePasswordAsync } from './1password.mjs';
 import {
   DEFAULT_BITWARDEN_FOLDER,
   fetchBitwardenCustomFields,
   fetchBitwardenFieldInfo,
   fetchBitwardenPassword,
+  fetchBitwardenTotp,
   isBitwardenCliAvailable,
   saveCredentialToBitwardenAsync,
   syncBitwardenAsync,
@@ -64,6 +65,13 @@ export async function resolveEntryPassword(entry, context = {}) {
     return fetchBitwardenPassword(entry, context);
   }
   throw new Error(`Unsupported credential provider "${provider}" for entry "${entry?.name || 'unknown'}".`);
+}
+
+/** The current 2FA code, from the item's own password manager. */
+export async function resolveEntryTotp(entry, context = {}) {
+  if (entry?.provider === '1password') return fetchOnePasswordTotp(entry, context);
+  if (entry?.provider === 'bitwarden') return fetchBitwardenTotp(entry, context);
+  throw new Error(`No 2FA code source for "${entry?.name || 'unknown'}".`);
 }
 
 /** Values of the extra inputs named by `entry.form` (Bitwarden only). */

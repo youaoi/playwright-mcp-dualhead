@@ -713,6 +713,119 @@ async function settleSubmission(page, entry, guard, submitted, message) {
   return { ok: true, reason: 'submitted', message: `${message} Current URL: ${page.url()}` };
 }
 
+const TOTP_WAIT_MS = 5000;
+
+/**
+ * Mark the one visible, empty input that asks for an authenticator code. Codes
+ * sent by SMS or mail are not ours to fill, and several boxes (one per digit)
+ * are left to the human.
+ */
+async function findTotpInput(page) {
+  const token = `mcp-${Math.random().toString(36).slice(2, 10)}`;
+  const found = await settleWithin(
+    page.evaluate((mark) => {
+      const codeRe =
+        /(^|[^a-z0-9])(otp|totp|2fa|mfa|one[-_\s]?time|auth[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|authenticator|two[-_\s]?factor)(?=$|[^a-z0-9])|認証コード|確認コード|ワンタイム|セキュリティコード|2段階|二段階/i;
+      const elsewhereRe = /sms|text message|e-?mail|メール|ショートメッセージ|電話/i;
+      const shown = (el) => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      const candidates = Array.from(
+        document.querySelectorAll('input:not([type]), input[type="text"], input[type="tel"], input[type="number"]'),
+      ).filter((el) => shown(el) && !el.disabled && !el.readOnly && !el.value);
+      const hintOf = (el) =>
+        `${el.getAttribute('autocomplete') || ''} ${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') || ''} ${el.labels?.[0]?.innerText || ''}`;
+      const codes = candidates.filter(
+        (el) => (el.getAttribute('autocomplete') || '').toLowerCase().includes('one-time-code') || codeRe.test(hintOf(el)),
+      );
+      if (codes.length !== 1) return null;
+      const el = codes[0];
+      // Another empty input in the same form means this is not a code-only step.
+      if (el.form && candidates.some((other) => other !== el && el.form.contains(other))) return null;
+      const maxLength = el.maxLength > 0 ? el.maxLength : 99;
+      if (maxLength < 6) return null;
+      const context = `${hintOf(el)} ${(el.form?.parentElement || el.parentElement?.parentElement || document.body).innerText.slice(0, 2000)}`;
+      if (elsewhereRe.test(context)) return null;
+      el.setAttribute('data-mcp-totp', mark);
+      return mark;
+    }, token),
+    PAGE_WAIT_MS,
+  );
+  return found ? page.locator(`[data-mcp-totp="${found}"]`) : null;
+}
+
+async function waitForTotpInput(page) {
+  const deadline = Date.now() + TOTP_WAIT_MS;
+  while (Date.now() < deadline) {
+    const input = await findTotpInput(page);
+    if (input) return input;
+    await page.waitForTimeout(250);
+  }
+  return null;
+}
+
+/** Whether a code input is still on screen after the code was sent. */
+async function totpWasRejected(page) {
+  const inputs = page.locator(
+    'input[autocomplete="one-time-code"]:visible, input[data-mcp-totp]:visible',
+  );
+  const deadline = Date.now() + SETTLE_MS;
+  let goneSince = null;
+  while (Date.now() < deadline) {
+    const count = await inputs.count().catch(() => null);
+    if (count === 0) {
+      goneSince ??= Date.now();
+      if (Date.now() - goneSince >= GONE_FOR_MS) return false;
+    } else {
+      goneSince = null;
+    }
+    await page.waitForTimeout(250);
+  }
+  return goneSince === null;
+}
+
+/**
+ * After an accepted password: fill the authenticator code once, if the item has
+ * one and the page asks for it. Never sent twice for the same login.
+ */
+async function completeTotpStep(page, entry, resolveTotp, outcome) {
+  const input = await waitForTotpInput(page);
+  if (!input) return outcome;
+  if (await detectChallenge(page).catch(() => false)) {
+    return { ok: false, reason: 'challenge', message: `Password accepted for "${entry.name}", but a verification/CAPTCHA challenge appeared on ${page.url()}.` };
+  }
+  let code;
+  try {
+    code = await resolveTotp(entry);
+  } catch (err) {
+    return { ok: false, reason: 'challenge', message: `Password accepted for "${entry.name}", but the 2FA code could not be read (${err.message}).` };
+  }
+  rememberPassword(code);
+  const typed = await input.fill(code, { timeout: 3000 }).then(() => true).catch(() => false);
+  if (!typed) {
+    return { ok: false, reason: 'challenge', message: `Password accepted for "${entry.name}", but the 2FA code could not be typed on ${page.url()}.` };
+  }
+  await submitFrom(page, input);
+  if (await totpWasRejected(page).catch(() => false)) {
+    await page.locator('input[data-mcp-totp]').fill('', { timeout: 1000 }).catch(() => {});
+    return {
+      ok: false,
+      reason: 'totp_rejected',
+      message: `The 2FA code for "${entry.name}" was not accepted on ${page.url()}. It is not sent again. Call \`handoff_to_human\` so the user can finish the login.`,
+    };
+  }
+  return { ...outcome, message: `${outcome.message.replace(/ Current URL: \S+$/, '')} The 2FA code was filled from the password manager. Current URL: ${page.url()}` };
+}
+
+/** Judge the password, then fill the 2FA code when allowed. */
+async function finishLogin(page, entry, guard, submitted, message, resolveTotp) {
+  const outcome = await settleSubmission(page, entry, guard, submitted, message);
+  if (!outcome.ok || !resolveTotp || !entry.hasTotp) return outcome;
+  return completeTotpStep(page, entry, resolveTotp, outcome);
+}
+
 function guardError(reason) {
   return Object.assign(new Error(reason), { code: 'LOGIN_GUARD' });
 }
@@ -779,7 +892,7 @@ async function loginWithRecordedForm(page, form, getValue, { beforePasswordSubmi
  * Execute 1-step or 2-step login on page using entry, fetching password lazily via resolvePassword if needed.
  */
 export async function performAutoLogin(page, entry, options = {}) {
-  const { resolvePassword, resolveUsername, resolveFields, guard, mapping } = options;
+  const { resolvePassword, resolveUsername, resolveFields, resolveTotp, guard, mapping } = options;
   let submission = null;
   const beforePasswordSubmit = async (locator) => {
     submission = { name: await locator.getAttribute('name').catch(() => null), url: page.url() };
@@ -838,12 +951,13 @@ export async function performAutoLogin(page, entry, options = {}) {
     }
     if (!submitted) await clearPasswordInputs(page).catch(() => {});
     if (submitted) {
-      return settleSubmission(
+      return finishLogin(
         page,
         entry,
         guard,
         submission,
         `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}) using the ${mapping ? 'given field mapping' : 'recorded form'}.`,
+        resolveTotp,
       );
     }
   }
@@ -957,11 +1071,12 @@ export async function performAutoLogin(page, entry, options = {}) {
   }
   await submitAndWait(page, pwLocator, plan.hasSubmitButton, submitLocator);
 
-  return settleSubmission(
+  return finishLogin(
     page,
     entry,
     guard,
     submission,
     `Login submitted for "${entry.name}" (${resolvedUsername || 'no username'}).`,
+    resolveTotp,
   );
 }

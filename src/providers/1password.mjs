@@ -100,6 +100,7 @@ export function buildOnePasswordIndexEntries(items) {
       hosts,
       username: usernameField?.value ? String(usernameField.value) : '',
       hasPassword: Boolean(passwordField),
+      ...(fields.some((f) => String(f?.type || '').toUpperCase() === 'OTP') ? { hasTotp: true } : {}),
       revisionDate: item.updated_at || null,
       creationDate: item.created_at || null,
     });
@@ -263,6 +264,16 @@ export async function fetchOnePasswordPassword(entry) {
     throw new Error(`1Password item "${entry?.name || lookup}" has no password value.`);
   }
   return String(password);
+}
+
+/** The current 2FA code of one item (only with --allow-totp). */
+export async function fetchOnePasswordTotp(entry) {
+  const lookup = entry?.itemId || entry?.name;
+  const args = ['item', 'get', lookup, '--otp'];
+  if (entry?.vault) args.push('--vault', entry.vault);
+  const code = (await runCliAsync(findOpBinary(), args, { env: getOpEnv(), timeout: 60000 })).trim();
+  if (!/^\d{6,8}$/.test(code)) throw new Error(`1Password item "${entry?.name || lookup}" gave no 2FA code.`);
+  return code;
 }
 
 export function setOnePasswordTokenInKeychain(token) {
