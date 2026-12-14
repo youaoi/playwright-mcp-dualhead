@@ -46,6 +46,7 @@ const BOOLEAN_FLAGS = new Set([
   'write-secrets-env',
   'no-keychain',
   'allow-unsafe-code',
+  'allow-totp',
 ]);
 
 function defaultConfigDir() {
@@ -73,6 +74,9 @@ Usage:
 Server options:
   --handoff-prefill <mode>   Fill saved values into manual login pages: off (default), local, or all.
                              all lets anyone holding the remote URL submit them
+  --handoff-reload <on|off>  Load the page again before a remote handoff, dropping scripts the AI ran (default: on)
+  --protect-secrets <on|off> Refuse AI reads and typing that could expose a password (default: on)
+  --allow-totp               Fill 2FA codes from the password manager after an accepted password (off by default)
   --allow-unsafe-code        Expose browser_run_code_unsafe (runs arbitrary code on this machine; off by default)
   --storage-state <path>     Load/save browser cookies & localStorage (loads if present, saves on handoff)
   --credentials-file <path>  Enable browser_auto_login & sync_credentials using credential index JSON
@@ -103,6 +107,16 @@ Server options:
   --api-key <token>          Single Bearer API key for HTTP mode
   -h, --help                 Show help
   -v, --version              Show version`);
+}
+
+/** on/off switches; anything unclear keeps the safe default. */
+function parseOnOff(raw, fallback, name) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const clean = String(raw).trim().toLowerCase();
+  if (['on', '1', 'true', 'yes'].includes(clean)) return true;
+  if (['off', '0', 'false', 'no'].includes(clean)) return false;
+  console.error(`[playwright-mcp-dualhead] Unknown value "${raw}" for --${name}; using "${fallback ? 'on' : 'off'}".`);
+  return fallback;
 }
 
 function parseFlags(argv) {
@@ -347,6 +361,9 @@ async function main() {
     allowUnsafeCode:
       Boolean(flags['allow-unsafe-code']) ||
       process.env.PLAYWRIGHT_ALLOW_UNSAFE_CODE === '1',
+    handoffReload: parseOnOff(flags['handoff-reload'] ?? process.env.PLAYWRIGHT_HANDOFF_RELOAD, true, 'handoff-reload'),
+    protectSecrets: parseOnOff(flags['protect-secrets'] ?? process.env.PLAYWRIGHT_PROTECT_SECRETS, true, 'protect-secrets'),
+    allowTotp: Boolean(flags['allow-totp']) || process.env.PLAYWRIGHT_ALLOW_TOTP === '1',
   };
 
   const rawHttpPort = flags['http-port'] ?? process.env.PLAYWRIGHT_HTTP_PORT;

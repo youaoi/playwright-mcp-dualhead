@@ -36,6 +36,15 @@ function currentPasswords() {
   return values;
 }
 
+/** Whether a password is known to this process (filled, captured or generated). */
+export function isKnownPassword(value) {
+  return typeof value === 'string' && currentPasswords().has(value);
+}
+
+export function hasKnownPasswords() {
+  return currentPasswords().size > 0;
+}
+
 function variantsOf(value) {
   return [
     value,

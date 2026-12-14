@@ -24,6 +24,7 @@ import {
   selectCredentialEntry,
   clearSecretInputs,
   createPrefill,
+  markSecretInputs,
 } from './auto-login.mjs';
 import { createLoginGuard, loginGuardPath } from './login-guard.mjs';
 import { ensureBitwardenSessionOnStartup } from './providers/bitwarden.mjs';
@@ -44,6 +45,15 @@ import {
 } from './handoff.mjs';
 import { getMessages } from './i18n.mjs';
 import { redactText, redactToolResult } from './redact.mjs';
+import {
+  focusIsSecret,
+  isTainted,
+  markTainted,
+  reopenPage,
+  secretsInPlay,
+  secretsOnPage,
+  targetIsSecret,
+} from './protect.mjs';
 import {
   getRemoteHandoffState,
   startRemoteHandoff,
@@ -279,6 +289,48 @@ function formatBitwardenSaveNote(bitwardenSave) {
   return `\nBitwarden: Save failed (${bitwardenSave.error}).`;
 }
 
+const FILE_OUTPUT_TOOLS = new Set([
+  'browser_snapshot',
+  'browser_evaluate',
+  'browser_console_messages',
+  'browser_network_requests',
+  'browser_network_request',
+  'browser_find',
+  UNSAFE_CODE_TOOL,
+]);
+const NO_SECRET_TYPING =
+  'Passwords are typed only by `browser_auto_login` (saved logins) or `browser_register_account` (new accounts), never by the AI. Do not ask the user for the password; if one is needed, call `handoff_to_human`.';
+
+/**
+ * Why a tool call would expose a password, or null. Called before forwarding,
+ * when --protect-secrets is on.
+ */
+async function checkSecretProtection(name, args, page) {
+  if (!page) return null;
+  // Marked before anything runs, so a "show password" toggle keeps the input known.
+  if (name !== 'browser_handle_dialog') await markSecretInputs(page);
+
+  if (args?.filename && FILE_OUTPUT_TOOLS.has(name) && (await secretsInPlay(page))) {
+    return `\`${name}\` with \`filename\` writes the output to disk without hiding passwords. Call it without \`filename\` to get the text with passwords hidden.`;
+  }
+  if (name === 'browser_evaluate' && (await secretsOnPage(page)).filled) {
+    return 'A password input on this page holds a value, so running code in the page is not allowed (it could read the password). Use browser_snapshot to read the page, or call it again once the password field is empty or the page has moved on.';
+  }
+  if (name === 'browser_take_screenshot' && (await secretsOnPage(page)).shown) {
+    return 'A password is shown as plain text on this page, so a screenshot would capture it. Hide it again (the "show password" toggle) or use browser_snapshot.';
+  }
+  if (name === 'browser_type' && (await targetIsSecret(page, args?.target))) return NO_SECRET_TYPING;
+  if (name === 'browser_fill_form') {
+    for (const field of Array.isArray(args?.fields) ? args.fields : []) {
+      if (await targetIsSecret(page, field?.target)) return NO_SECRET_TYPING;
+    }
+  }
+  if (name === 'browser_press_key' && String(args?.key ?? '').length === 1 && (await focusIsSecret(page))) {
+    return NO_SECRET_TYPING;
+  }
+  return null;
+}
+
 // Set while a remote handoff is being set up, before its session exists.
 let preparingRemote = 0;
 
@@ -347,11 +399,14 @@ async function runHumanHandoff({
     if (!page) {
       throw new Error('No active headless tab is available for remote handoff.');
     }
-    if (targetUrl && page.url() !== targetUrl) {
-      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
-    }
     preparingRemote += 1;
     try {
+      if (targetUrl && page.url() !== targetUrl) {
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+      } else if (remoteConfig.reload) {
+        // A fresh document, so nothing the AI planted watches the human type.
+        await reopenPage(page);
+      }
       const prefilled = remotePrefill ? await remotePrefill(page).catch(() => null) : null;
       return await startRemoteHandoff({
         page,
@@ -626,6 +681,8 @@ async function createDualheadRuntime(options = {}) {
     viewportSize,
     allowUnsafeCode = false,
     handoffPrefill = 'off',
+    handoffReload = true,
+    protectSecrets = true,
   } = options;
   const requestedPrefill = String(handoffPrefill || 'off').trim().toLowerCase();
   const prefillMode = PREFILL_MODES.includes(requestedPrefill) ? requestedPrefill : 'off';
@@ -641,7 +698,9 @@ async function createDualheadRuntime(options = {}) {
     remoteBind,
     remoteTtlSeconds,
     notifyWebhook,
+    reload: handoffReload !== false,
   };
+  const protecting = protectSecrets !== false;
 
   const userAgent = autoUa
     ? await resolveLatestChromeUserAgent({ explicitUa })
@@ -923,6 +982,9 @@ async function createDualheadRuntime(options = {}) {
           };
         }
 
+        // Code the AI ran in this page could read what is typed next.
+        if (protecting && isTainted(page)) await reopenPage(page);
+
         const entries = loadCredentialEntries(resolvedCredentialsPath);
         const waitSec = args.waitTimeoutSeconds ?? defaultWaitTimeoutSeconds;
         if (entries.length === 0) {
@@ -1104,6 +1166,14 @@ async function createDualheadRuntime(options = {}) {
           isError: !outcome.ok,
         };
       }
+
+      if (protecting) {
+        const refusal = await checkSecretProtection(name, args, ensureTracker().getActivePage());
+        if (refusal) {
+          return { content: [{ type: 'text', text: `### Refused to protect a password\n${refusal}` }], isError: true };
+        }
+      }
+      if (name === 'browser_evaluate' || name === UNSAFE_CODE_TOOL) markTainted(ensureTracker().getActivePage());
 
       if (name === 'browser_tabs' && args?.action === 'select' && typeof args?.index === 'number') {
         ensureTracker().selectIndex(args.index);

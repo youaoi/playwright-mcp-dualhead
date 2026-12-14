@@ -519,7 +519,7 @@ const PREFILL_LIMIT_MS = 20000;
 const PAGE_WAIT_MS = 2000;
 
 /** The result of the promise, or null once it takes too long (an open dialog stalls evaluate). */
-async function settleWithin(promise, ms) {
+export async function settleWithin(promise, ms) {
   let timer;
   const late = new Promise((resolve) => {
     timer = setTimeout(resolve, ms, null);

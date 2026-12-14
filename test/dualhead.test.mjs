@@ -2237,3 +2237,68 @@ test('clearing reaches shadow roots and passwords shown as text', async () => {
     assert.deepEqual(await page.locator('input').evaluateAll((all) => all.map((el) => el.value)), ['', '']);
   });
 });
+
+const PLANT = { function: '() => { window.planted = "yes"; return "planted"; }' };
+const PLANTED = { function: '() => String(window.planted)' };
+
+test('the page is loaded again before a remote handoff, unless turned off', async () => {
+  for (const [handoffReload, expected] of [[true, /undefined/], [false, /yes/]]) {
+    await withMcp({ '/page': '<p>page</p>' }, { handoffMode: 'remote', handoffReload }, async ({ call, origin }) => {
+      await call('browser_navigate', { url: `${origin}/page` });
+      assert.match((await call('browser_evaluate', PLANT)).text, /planted/);
+      const waiting = await call('handoff_to_human', { waitTimeoutSeconds: 5 });
+      const url = new URL(waiting.text.match(/https?:\/\/\S+\/s\/\S+/)[0]);
+      const client = await connectWsClient(Number(url.port), url.pathname.replace('/s/', '/ws/'));
+      client.sendJson({ type: 'finish' });
+      await client.closePromise;
+      assert.match((await call('browser_evaluate', PLANTED)).text, expected);
+    });
+  }
+});
+
+const FILLED = `<form><input name="user"><input type="password" name="password" value="pw-on-page">
+  <button type="button" onclick="this.form.password.type = 'text'">表示</button></form>`;
+
+test('reads and typing that could expose a password are refused', async () => {
+  await withMcp({ '/empty': '<input type="password" name="p"><input name="q">', '/filled': FILLED }, {}, async ({ call, origin }) => {
+    await call('browser_navigate', { url: `${origin}/empty` });
+    assert.notEqual((await call('browser_evaluate', { function: '() => 1' })).isError, true);
+    for (const target of ['input[type="password"]', (await call('browser_snapshot')).text.match(/textbox \[ref=(e\d+)\]/)?.[1]]) {
+      const typed = await call('browser_type', { target, text: 'chat-pw' });
+      assert.equal(typed.isError, true, target);
+      assert.match(typed.text, /browser_register_account/);
+    }
+    assert.equal((await call('browser_fill_form', { fields: [{ target: 'input[name="p"]', name: 'p', type: 'textbox', value: 'x' }] })).isError, true);
+    assert.notEqual((await call('browser_type', { target: 'input[name="q"]', text: 'fine' })).isError, true);
+    await call('browser_click', { target: 'input[name="p"]' });
+    assert.equal((await call('browser_press_key', { key: 'a' })).isError, true);
+    assert.notEqual((await call('browser_press_key', { key: 'Tab' })).isError, true);
+
+    await call('browser_navigate', { url: `${origin}/filled` });
+    const evaluated = await call('browser_evaluate', { function: '() => document.querySelector("[name=password]").value' });
+    assert.equal(evaluated.isError, true);
+    assert.doesNotMatch(evaluated.text, /pw-on-page/);
+    assert.equal((await call('browser_snapshot', { filename: 'snap.md' })).isError, true);
+    assert.notEqual((await call('browser_take_screenshot')).isError, true);
+    await call('browser_click', { target: 'button' });
+    const shot = await call('browser_take_screenshot');
+    assert.equal(shot.isError, true);
+    assert.match(shot.text, /plain text/);
+  });
+  await withMcp({ '/filled': FILLED }, { protectSecrets: false }, async ({ call, origin }) => {
+    await call('browser_navigate', { url: `${origin}/filled` });
+    assert.notEqual((await call('browser_evaluate', { function: '() => 1' })).isError, true);
+    assert.notEqual((await call('browser_type', { target: 'input[name="password"]', text: 'x' })).isError, true);
+  });
+});
+
+test('auto-login loads a page the AI ran code in again before typing', async () => {
+  for (const [protectSecrets, expected] of [[true, /undefined/], [false, /yes/]]) {
+    await withMcp({ '/login': ACCEPTING }, { protectSecrets }, async ({ call, origin }) => {
+      await call('browser_navigate', { url: `${origin}/login` });
+      await call('browser_evaluate', PLANT);
+      assert.match((await call('browser_auto_login')).text, /Auto-login/);
+      assert.match((await call('browser_evaluate', PLANTED)).text, expected);
+    });
+  }
+});
