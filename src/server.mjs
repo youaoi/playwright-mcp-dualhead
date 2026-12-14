@@ -71,6 +71,7 @@ import {
   isRemoteHandoffActive,
 } from './remote-handoff.mjs';
 import { resolveLatestChromeUserAgent } from './resolve-ua.mjs';
+import { createUsageLog, usageLogPath } from './usage-log.mjs';
 
 const require = createRequire(import.meta.url);
 const pkg = require('../package.json');
@@ -818,6 +819,7 @@ async function createDualheadRuntime(options = {}) {
   const loginGuard = credentialsEnabled
     ? createLoginGuard(loginGuardPath(resolvedCredentialsPath))
     : null;
+  const usageLog = credentialsEnabled ? createUsageLog(usageLogPath(resolvedCredentialsPath)) : { record: () => {} };
   let lastSubmission = null;
   let pendingMapping = null;
   const pageKey = (url) => {
@@ -829,15 +831,20 @@ async function createDualheadRuntime(options = {}) {
       ? {
           enabled: true,
           loadEntriesFn: () => loadCredentialEntries(resolvedCredentialsPath),
-          saveFn: (payload) =>
-            saveCredentialToBitwardenAsync({
+          saveFn: async (payload) => {
+            const result = await saveCredentialToBitwardenAsync({
               ...payload,
               folderName: bitwardenFolder,
               jsonOutPath: resolvedCredentialsPath,
               lang,
               notify,
               timeoutSeconds: defaultWaitTimeoutSeconds,
-            }),
+            });
+            if (!payload.dryRun) {
+              usageLog.record('credential_saved', { item: result.name, itemId: result.itemId, host: result.host, action: result.action });
+            }
+            return result;
+          },
         }
       : null;
   // Sign-ups in progress, by origin: the listed inputs, the password made, the saved item.
@@ -866,6 +873,7 @@ async function createDualheadRuntime(options = {}) {
         notes: msg.registerConfirmedNote(new Date().toISOString()),
       });
       registrations.delete(key);
+      usageLog.record('register_confirmed', { item: saved.name, itemId: reg.itemId, url: page.url() });
       return { content: [{ type: 'text', text: `### Sign-up confirmed\nBitwarden item "${saved.name}" is marked as confirmed. \`browser_auto_login\` can use it from now on.` }] };
     }
 
@@ -947,8 +955,10 @@ async function createDualheadRuntime(options = {}) {
           });
           reg.itemId = saved.itemId;
           reg.itemName = saved.name;
+          usageLog.record('register_pending', { item: saved.name, itemId: saved.itemId, url: page.url() });
         } else if (makeNew || username !== reg.username) {
           await updateBitwardenItemAsync({ ...bitwardenContext, itemId: reg.itemId, password, username });
+          if (makeNew) usageLog.record('register_new_password', { item: reg.itemName, itemId: reg.itemId, url: page.url() });
         }
       } catch (err) {
         throw new Error(`Saving the new password to Bitwarden failed (${err.message}). Nothing was typed.`);
@@ -1077,6 +1087,7 @@ async function createDualheadRuntime(options = {}) {
           };
         }
         loginGuard.finish(last.entry, { rejected: true });
+        usageLog.record('login_failure_reported', { item: last.entry.name, itemId: last.entry.itemId, url: last.page.url() });
         lastSubmission = null;
         await clearPasswordInputs(last.page).catch(() => {});
         return {
@@ -1104,6 +1115,7 @@ async function createDualheadRuntime(options = {}) {
             isError: true,
           };
         }
+        usageLog.record('handoff', { url: targetUrl, mode: args.target || resolvedHandoffMode });
         return runHumanHandoff({
           client,
           page: activePage,
@@ -1288,8 +1300,15 @@ async function createDualheadRuntime(options = {}) {
           });
           return { localPrefill: prefill, remotePrefill: prefillMode === 'all' ? prefill : null };
         };
-        const manualLogin = (reasonMessage, { bannerReason = msg.defaultLoginReason, withPassword = true } = {}) =>
-          runHumanHandoff({
+        const manualLogin = (reasonMessage, { bannerReason = msg.defaultLoginReason, withPassword = true } = {}) => {
+          usageLog.record('manual_login', {
+            item: selection.entry.name,
+            itemId: selection.entry.itemId,
+            url: page.url(),
+            mode: resolvedHandoffMode,
+            prefill: prefillMode === 'off' ? 'off' : `${prefillMode}${withPassword ? '' : ' (no password)'}`,
+          });
+          return runHumanHandoff({
             ...prefillOptions(withPassword),
             client,
             page,
@@ -1305,6 +1324,7 @@ async function createDualheadRuntime(options = {}) {
             remoteConfig,
             credentialSave: credentialSaveConfig,
           });
+        };
         // Checked before anything is fetched or typed.
         const blocked = loginGuard.check(selection.entry);
         if (blocked) return manualLogin(blocked);
@@ -1358,6 +1378,8 @@ async function createDualheadRuntime(options = {}) {
           outcome = { ok: false, reason: 'error', message: `Auto-login failed: ${err.message}` };
         }
 
+        usageLog.record('auto_login', { item: selection.entry.name, itemId: selection.entry.itemId, url: page.url(), outcome: outcome.reason });
+        if (outcome.totp) usageLog.record('totp_filled', { item: selection.entry.name, itemId: selection.entry.itemId, url: page.url() });
         if (outcome.reason === 'guard') return manualLogin(outcome.message);
 
         if (outcome.reason === 'needs_mapping') {

@@ -816,7 +816,7 @@ async function completeTotpStep(page, entry, resolveTotp, outcome) {
       message: `The 2FA code for "${entry.name}" was not accepted on ${page.url()}. It is not sent again. Call \`handoff_to_human\` so the user can finish the login.`,
     };
   }
-  return { ...outcome, message: `${outcome.message.replace(/ Current URL: \S+$/, '')} The 2FA code was filled from the password manager. Current URL: ${page.url()}` };
+  return { ...outcome, totp: true, message: `${outcome.message.replace(/ Current URL: \S+$/, '')} The 2FA code was filled from the password manager. Current URL: ${page.url()}` };
 }
 
 /** Judge the password, then fill the 2FA code when allowed. */

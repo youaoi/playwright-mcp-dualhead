@@ -7,6 +7,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { resolveLang } from '../src/i18n.mjs';
 import { loginGuardPath, resetLoginGuard } from '../src/login-guard.mjs';
+import { readUsageLog, usageLogPath } from '../src/usage-log.mjs';
 import {
   clearOnePasswordTokenInKeychain,
   DEFAULT_OP_VAULT,
@@ -35,6 +36,7 @@ const SUBCOMMANDS = new Set([
   'clear-1password-token',
   'save-storage',
   'reset-login-guard',
+  'usage-log',
 ]);
 
 const BOOLEAN_FLAGS = new Set([
@@ -70,6 +72,7 @@ Usage:
   playwright-mcp-dualhead clear-1password-token
   playwright-mcp-dualhead save-storage <url> [--storage-state <path>] [--user-agent <ua>] [--no-auto-ua]
   playwright-mcp-dualhead reset-login-guard [<item name or id>] [--credentials-file <path>]
+  playwright-mcp-dualhead usage-log [--tail <n>] [--credentials-file <path>]
 
 Server options:
   --handoff-prefill <mode>   Fill saved values into manual login pages: off (default), local, or all.
@@ -306,6 +309,24 @@ async function main() {
     const cleared = resetLoginGuard(statePath, positional[0]);
     console.log(`Cleared ${cleared.length} login guard record(s) in ${statePath}.`);
     for (const name of cleared) console.log(`  - ${name}`);
+    return;
+  }
+
+  if (subcommand === 'usage-log') {
+    const logPath = usageLogPath(
+      flags['credentials-file'] ||
+        flags['bitwarden-file'] ||
+        process.env.PLAYWRIGHT_CREDENTIALS_FILE ||
+        process.env.PLAYWRIGHT_BITWARDEN_FILE ||
+        defaultCredentialsPath(),
+    );
+    const tail = Number.parseInt(flags.tail || '50', 10);
+    const lines = readUsageLog(logPath, Number.isFinite(tail) ? tail : 50);
+    if (lines.length === 0) console.log(`No usage recorded yet (${logPath}).`);
+    for (const { at, event, ...rest } of lines) {
+      const details = Object.entries(rest).map(([key, value]) => `${key}=${value}`).join(' ');
+      console.log(`${at}  ${event}${details ? `  ${details}` : ''}`);
+    }
     return;
   }
 

@@ -50,6 +50,7 @@ import {
 } from '../src/remote-tunnel.mjs';
 import { buildServerInstructions, resolveHandoffMode, startHttpMcpServer } from '../src/server.mjs';
 import { generatePassword } from '../src/register.mjs';
+import { createUsageLog, readUsageLog } from '../src/usage-log.mjs';
 import { buildOnePasswordIndexEntries } from '../src/providers/1password.mjs';
 import {
   CapturedCredentialStore,
@@ -2472,5 +2473,31 @@ test('sign-up: the AI gets the inputs and rules, never the password, and nothing
   } finally {
     delete process.env.FAKE_BW_FAIL_CREATE;
     bw.restore();
+  }
+});
+
+test('the usage log records what was done and where, never a value', async () => {
+  await withMcp({ '/login': ACCEPTING }, {}, async ({ call, origin, statePath }) => {
+    await call('browser_navigate', { url: `${origin}/login` });
+    await call('browser_auto_login');
+    const logPath = path.join(path.dirname(statePath), 'playwright-usage-log.jsonl');
+    const raw = fs.readFileSync(logPath, 'utf8');
+    const [line] = readUsageLog(logPath);
+    assert.deepEqual([line.event, line.item, line.itemId, line.host, line.outcome], ['auto_login', 'Local', 's1', '127.0.0.1', 'submitted']);
+    assert.doesNotMatch(raw, /pw-local-1|taro/);
+    assert.equal(fs.statSync(logPath).mode & 0o777, 0o600);
+  });
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-'));
+  try {
+    const log = createUsageLog(path.join(dir, 'log.jsonl'));
+    log.record('auto_login', { item: 'A', password: 'never-written', value: 'never', url: 'https://a.example/x' });
+    fs.appendFileSync(log.path, 'x'.repeat(1024 * 1024 + 1) + '\n');
+    log.record('handoff', { url: 'https://b.example/' });
+    assert.ok(fs.existsSync(`${log.path}.1`));
+    assert.deepEqual(readUsageLog(log.path, 1).map((l) => [l.event, l.host]), [['handoff', 'b.example']]);
+    assert.doesNotMatch(fs.readFileSync(`${log.path}.1`, 'utf8'), /never/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
