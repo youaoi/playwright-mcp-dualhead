@@ -83,6 +83,7 @@ MCP クライアント (stdio / Streamable HTTP)
 - **先着優先（`auto`）**: 両方を同時に出し、先に操作された方を残します。
 - **通知**: `--notify-webhook` で ntfy / Discord / Slack / 汎用 Webhook に URL を送ります。ntfy はロック画面の通知から直接開けます。
 - **公開経路**: Tailscale Serve（`--remote-url`）か Cloudflare Quick Tunnel（`--remote-tunnel cloudflare`）。
+- **拒否**: スマホの画面の「拒否」で依頼を断れます。理由（アカウントがない／今は確認できない／ログインせずに進めてほしい／心当たりがない／サイトに拒否された）を選び、一言メモも送れます。URL は無効になり、何も保存せず、AI には次のツール呼び出しで伝えます。
 - *制約*: スマホへの引き継ぎでは、手元端末のパスキーやカメラは使えません。必要なら `target: "local"` を指定してください。
 
 ### パスワード管理アプリとの連携

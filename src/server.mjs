@@ -71,6 +71,7 @@ import {
   getRemoteHandoffState,
   startRemoteHandoff,
   isRemoteHandoffActive,
+  takeRemoteDenial,
 } from './remote-handoff.mjs';
 import { resolveLatestChromeUserAgent } from './resolve-ua.mjs';
 import { createUsageLog, usageLogPath } from './usage-log.mjs';
@@ -349,6 +350,34 @@ function formatRemoteResponse(res, reasonMessage, bannerReason) {
   };
 }
 
+const DENIAL_GUIDANCE = {
+  '': 'Do not retry the login or issue a new handoff unless the user asks. Tell them you stopped and ask how to proceed.',
+  no_account:
+    'The user has no account there. Do not sign up on your own (no `browser_register_account`); ask whether they want one.',
+  not_now: 'The user cannot check it right now. Stop this task and do not issue a new handoff until they ask.',
+  skip_login:
+    'The user wants you to continue without logging in. Do only what works without an account and tell them what had to be left out.',
+  suspicious:
+    'The user does not recognize this request. Stop working on that site and report what you were doing there and why.',
+  rejected:
+    'The site refused the user\'s login (for example a block, a lock or a rejected password). Do not try to log in again, which could lock the account further. Report what you were doing there and ask how to proceed.',
+};
+
+/** Tells the caller that the user refused. Consumes the refusal, so later calls run normally. */
+function reportDenial(denial) {
+  takeRemoteDenial();
+  const note = denial.note ? `\nThe user's note, typed on the handoff page: ${JSON.stringify(denial.note)}` : '';
+  return {
+    content: [
+      {
+        type: 'text',
+        text: `### Handoff Denied by User\nThe user pressed "Deny" on the remote handoff page (${denial.url}).\nReason: ${denial.reason || 'not given'}${note}\n\nNext step for assistant: ${DENIAL_GUIDANCE[denial.reason]} If this call was meant to do something else, it was not run; call it again if it is still appropriate.`,
+      },
+    ],
+    isError: true,
+  };
+}
+
 function formatBitwardenSaveNote(bitwardenSave) {
   if (!bitwardenSave) return '';
   if (bitwardenSave.ok) {
@@ -450,7 +479,9 @@ async function runHumanHandoff({
   }
 
   if (existingRemote.active) {
-    const res = await existingRemote.session.handle.waitForProgress(seconds);
+    const { handle } = existingRemote.session;
+    const res = await handle.waitForProgress(seconds);
+    if (res.status === 'denied') return reportDenial(handle.denial);
     if (res.status === 'completed') {
       const snap = await getSnapshotContent(client);
       const saveNote = formatBitwardenSaveNote(res.bitwardenSave);
@@ -502,6 +533,7 @@ async function runHumanHandoff({
         persistStateFn: persistContextStorageState,
         credentialSave,
         onClientConnect,
+        onDeny: remoteConfig.onDeny,
         prefilled,
       });
     } catch (err) {
@@ -530,6 +562,7 @@ async function runHumanHandoff({
       };
     }
     const res = await remoteHandle.waitForProgress(seconds);
+    if (res.status === 'denied') return reportDenial(remoteHandle.denial);
     if (res.status === 'completed') {
       const snap = await getSnapshotContent(client);
       const saveNote = formatBitwardenSaveNote(res.bitwardenSave);
@@ -616,6 +649,7 @@ async function runHumanHandoff({
         : undefined,
     });
   } catch (err) {
+    if (remoteHandle?.denial) return reportDenial(remoteHandle.denial);
     if (remoteHandle && !remoteHandle.isFinished) {
       if (remoteHandle.isConnected) {
         return formatRemoteResponse(
@@ -640,6 +674,8 @@ async function runHumanHandoff({
       isError: true,
     };
   }
+
+  if (remoteHandle?.denial) return reportDenial(remoteHandle.denial);
 
   if (interactiveResult.status === 'cancelled_by_remote' && remoteHandle) {
     if (remoteHandle.isFinished) {
@@ -836,6 +872,8 @@ async function createDualheadRuntime(options = {}) {
     ? createLoginGuard(loginGuardPath(resolvedCredentialsPath))
     : null;
   const usageLog = credentialsEnabled ? createUsageLog(usageLogPath(resolvedCredentialsPath)) : { record: () => {} };
+  // The reason's code only: the note is what the user typed.
+  remoteConfig.onDeny = ({ reason, url }) => usageLog.record('handoff_denied', { url, outcome: reason || 'not_given' });
   let lastSubmission = null;
   let pendingMapping = null;
   const pageKey = (url) => {
@@ -1122,6 +1160,10 @@ async function createDualheadRuntime(options = {}) {
           isError: true,
         };
       }
+
+      // The first call after a refusal is answered with it instead of being run.
+      const denial = takeRemoteDenial();
+      if (denial) return reportDenial(denial);
 
       // Once the caller moves on, an error on screen no longer belongs to that login.
       if ([AUTO_LOGIN_TOOL.name, HANDOFF_TOOL.name, 'browser_navigate', 'browser_tabs'].includes(name)) {

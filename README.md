@@ -83,6 +83,7 @@ MCP client (stdio / Streamable HTTP)
 - **First touch wins (`auto`)**: Offers both at once and keeps whichever one is used first.
 - **Notifications**: `--notify-webhook` sends the URL to ntfy / Discord / Slack / a generic webhook. ntfy links open directly from the lock screen notification.
 - **Public access**: Tailscale Serve (`--remote-url`) or Cloudflare Quick Tunnel (`--remote-tunnel cloudflare`).
+- **Deny**: The phone page has a "Deny" button. You can pick a reason (no account / can't check now / continue without logging in / don't recognize it / the site refused my login) and add a note. The URL stops working, nothing is saved, and the AI is told on its next tool call.
 - *Limitation*: Passkeys and cameras on the local device can't be used during a phone handoff. If needed, specify `target: "local"`.
 
 ### Password Manager Integration

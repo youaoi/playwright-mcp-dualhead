@@ -12,6 +12,8 @@ const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const DEFAULT_REMOTE_TTL_SECONDS = 300;
 const MIN_REMOTE_TTL_SECONDS = 60;
 const MAX_REMOTE_TTL_SECONDS = 900;
+const DENY_REASONS = ['no_account', 'not_now', 'skip_login', 'suspicious', 'rejected'];
+const DENY_NOTE_MAX = 200;
 
 const KEY_CODES = {
   Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 },
@@ -26,6 +28,14 @@ const KEY_CODES = {
 
 let activeRemoteSession = null;
 let recentCompletedRemote = null;
+let pendingDenial = null;
+
+/** A refusal by the user that the caller has not been told about yet. Returned once. */
+export function takeRemoteDenial() {
+  const denial = pendingDenial;
+  pendingDenial = null;
+  return denial;
+}
 
 export function clampRemoteTtlSeconds(raw) {
   const n = Number(raw);
@@ -155,6 +165,11 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
   .btn.done-btn { background: #10b981; color: #052e16; }
   .btn.save-bw { background: #0284c7; color: #fff; }
   .btn.warn { background: #d97706; color: #fff; border: 1px solid #fbbf24; }
+  .btn.deny { background: #b91c1c; color: #fff; }
+  .deny-card { width: 100%; max-width: 380px; max-height: 90vh; overflow: auto; text-align: left; font-size: 14px; }
+  .deny-card label { display: flex; align-items: center; gap: 10px; padding: 9px 0; cursor: pointer; }
+  .deny-card .text-input { width: 100%; margin: 8px 0 14px; }
+  .deny-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .btn.sec { background: #1f2937; color: #e2e8f0; border: 1px solid #374151; }
   .btn:disabled { opacity: 0.55; cursor: default; }
   .save-bar {
@@ -221,6 +236,7 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
   <div class="app">
     <div id="topbar" class="bar">
       <span id="status-msg" class="bar-text">${escapeHtml(msg.remoteBannerPending(reason))}</span>
+      <button id="deny-btn" class="btn deny" type="button">${escapeHtml(msg.buttonDeny)}</button>
       <button id="done-btn" class="btn">${escapeHtml(msg.buttonLabel)}</button>
     </div>
     <div class="url-strip">
@@ -239,6 +255,23 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
         <div class="pv-actions">
           <button id="preview-back" class="pv-back" type="button">${escapeHtml(msg.previewBack)}</button>
           <button id="preview-ok" class="pv-ok" type="button">${escapeHtml(msg.previewConfirm)}</button>
+        </div>
+      </div>
+    </div>
+    <div id="deny-sheet" class="status-overlay">
+      <div class="status-card deny-card">
+        <h3 style="margin:0 0 8px;">${escapeHtml(msg.denyTitle)}</h3>
+        <p style="margin:0 0 8px;color:#94a3b8;overflow-wrap:anywhere;">${escapeHtml(reason)}</p>
+        ${['', ...DENY_REASONS]
+          .map(
+            (reason) =>
+              `<label><input type="radio" name="deny-reason" value="${reason}"${reason ? '' : ' checked'} />${escapeHtml(msg.denyReasons[reason])}</label>`,
+          )
+          .join('')}
+        <input id="deny-note" class="text-input" type="text" maxlength="${DENY_NOTE_MAX}" autocomplete="off" placeholder="${escapeHtml(msg.denyNotePlaceholder)}" />
+        <div class="deny-actions">
+          <button id="deny-back" class="btn sec" type="button">${escapeHtml(msg.denyBack)}</button>
+          <button id="deny-send" class="btn deny" type="button">${escapeHtml(msg.denySend)}</button>
         </div>
       </div>
     </div>
@@ -288,6 +321,8 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       const viewBtn = document.getElementById('view-btn');
       const overlay = document.getElementById('overlay');
       const preview = document.getElementById('preview');
+      const denyBtn = document.getElementById('deny-btn');
+      const denySheet = document.getElementById('deny-sheet');
       let pendingSaveLabel = '';
       const overlayTitle = document.getElementById('overlay-title');
       const overlaySub = document.getElementById('overlay-sub');
@@ -438,6 +473,7 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
           preview.classList.add('show');
         } else if (msg.type === 'closed') {
           preview.classList.remove('show');
+          denySheet.classList.remove('show');
           overlayTitle.textContent = msg.title || overlayTitle.textContent;
           overlaySub.textContent = msg.message || overlaySub.textContent;
           overlay.classList.add('show');
@@ -538,6 +574,19 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
         doneBtn.textContent = ${JSON.stringify(msg.buttonSaving)};
         send({ type: 'finish', saveToBitwarden: false });
       });
+      denyBtn.addEventListener('click', () => denySheet.classList.add('show'));
+      document.getElementById('deny-back').addEventListener('click', () => denySheet.classList.remove('show'));
+      document.getElementById('deny-send').addEventListener('click', () => {
+        doneBtn.disabled = true;
+        saveBwBtn.disabled = true;
+        denyBtn.disabled = true;
+        denySheet.classList.remove('show');
+        send({
+          type: 'deny',
+          reason: document.querySelector('input[name="deny-reason"]:checked').value,
+          note: document.getElementById('deny-note').value,
+        });
+      });
       saveBwBtn.addEventListener('click', () => {
         pendingSaveLabel = saveBwBtn.textContent;
         saveBwBtn.disabled = true;
@@ -596,6 +645,7 @@ export async function startRemoteHandoff({
   persistStateFn,
   credentialSave = null,
   onClientConnect,
+  onDeny,
   prefilled = null,
 }) {
   if (!page) {
@@ -642,6 +692,7 @@ export async function startRemoteHandoff({
   const releasePassword = watchPassword(() => capturedStore.peekRaw()?.password);
   const canSaveToBitwarden = Boolean(credentialSave?.enabled && typeof credentialSave?.saveFn === 'function');
   let confirmedSave = null;
+  let denial = null;
   let markClosed;
   const closed = new Promise((resolve) => {
     markClosed = resolve;
@@ -847,9 +898,15 @@ export async function startRemoteHandoff({
     res.end(`<!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>${escapeHtml(msg.remoteExpiredTitle)}</title></head><body style="font-family:-apple-system,sans-serif;background:#0b1020;color:#e5e7eb;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:24px;text-align:center;"><div><h2 style="margin:0 0 8px;">${escapeHtml(msg.remoteExpiredTitle)}</h2><p style="margin:0;color:#94a3b8;font-size:14px;">${escapeHtml(msg.remoteExpiredBody)}</p></div></body></html>`);
   });
 
-  const cleanup = async ({ status, message, saveToBitwarden = false }) => {
+  const cleanup = async ({ status, message, saveToBitwarden = false, refusal = null }) => {
     if (finished) return;
     finished = true;
+    // Before the first await, so no caller sees a finished session without its refusal.
+    if (status === 'denied') {
+      denial = { ...refusal, url: page.url() };
+      pendingDenial = denial;
+      onDeny?.(denial);
+    }
     clearTimeout(ttlTimer);
     clearInterval(offerTimer);
     page.off('load', onPageLoad);
@@ -893,6 +950,12 @@ export async function startRemoteHandoff({
         type: 'closed',
         title: msg.remoteCompletedTitle,
         message: closedMessage,
+      });
+    } else if (status === 'denied') {
+      sendToClient({
+        type: 'closed',
+        title: msg.remoteDeniedTitle,
+        message: msg.remoteDeniedBody,
       });
     } else if (status === 'timeout') {
       sendToClient({
@@ -938,7 +1001,7 @@ export async function startRemoteHandoff({
     if (tunnel) {
       await tunnel.close().catch(() => {});
     }
-    markClosed(bitwardenSave);
+    markClosed({ status, bitwardenSave });
     notifyWaiters({ status, url: page.url(), shareUrl, reason: cleanReason, message, bitwardenSave });
   };
 
@@ -1163,6 +1226,10 @@ export async function startRemoteHandoff({
         // Nothing is saved that was not shown first.
         if (ev.saveToBitwarden && !confirmedSave) return;
         await cleanup({ status: 'completed', saveToBitwarden: Boolean(ev.saveToBitwarden) });
+      } else if (ev.type === 'deny') {
+        const reason = DENY_REASONS.includes(ev.reason) ? ev.reason : '';
+        const note = typeof ev.note === 'string' ? ev.note.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim().slice(0, DENY_NOTE_MAX) : '';
+        await cleanup({ status: 'denied', refusal: { reason, note } });
       }
     };
 
@@ -1258,7 +1325,7 @@ export async function startRemoteHandoff({
   const waitForProgress = (seconds) => {
     // Not before the page is cleared and anything confirmed is saved.
     if (finished) {
-      return closed.then((bitwardenSave) => ({ status: 'completed', url: page.url(), shareUrl, reason: cleanReason, bitwardenSave }));
+      return closed.then(({ status, bitwardenSave }) => ({ status: status === 'denied' ? 'denied' : 'completed', url: page.url(), shareUrl, reason: cleanReason, bitwardenSave }));
     }
     if (clientConnected) {
       return Promise.resolve({ status: 'remote_active', url: page.url(), shareUrl, reason: cleanReason });
@@ -1292,6 +1359,9 @@ export async function startRemoteHandoff({
     },
     get isFinished() {
       return finished;
+    },
+    get denial() {
+      return denial;
     },
     get remainingTtlSeconds() {
       return Math.max(1, Math.ceil((expiresAt - Date.now()) / 1000));
