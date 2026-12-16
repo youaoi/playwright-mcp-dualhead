@@ -1,0 +1,4 @@
+contact_links:
+  - name: Security problem
+    url: https://github.com/youaoi/playwright-mcp-dualhead/security/advisories/new
+    about: Please report it privately, not as an issue.
