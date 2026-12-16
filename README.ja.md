@@ -2,7 +2,7 @@
 
 [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [アップデートログ](CHANGELOG.md)
 
-![playwright-mcp-dualhead](./assets/cover.jpg)
+![playwright-mcp-dualhead](./assets/cover.ja.jpg)
 
 **ブラウザ作業はAIに。危ない一歩は人に。**
 
