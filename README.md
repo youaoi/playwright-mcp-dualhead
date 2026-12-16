@@ -1,6 +1,6 @@
 # playwright-mcp-dualhead
 
-[English](README.md) | [日本語](README.ja.md) | [Changelog](CHANGELOG.md)
+[English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [Changelog](CHANGELOG.md)
 
 ![playwright-mcp-dualhead](./assets/cover.jpg)
 
@@ -8,7 +8,7 @@
 
 An MCP server built on [`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp). The AI normally works in a headless browser. When a step needs a human (login, CAPTCHA, 2FA, irreversible actions), only that step is handed off to a local window or your phone. When the human is done, the login state goes back to the AI.
 
-> Quick links: [Concept](#concept) · [Demos](#demos) · [Who Does What](#who-does-what-ai-and-human) · [Setup](#setup) · [MCP Tools](#mcp-tools) · [Risky Options](#risky-options) · [What It Protects](#what-it-protects-and-what-it-doesnt) · [CLI Reference](#cli-reference)
+> Quick links: [Concept](#concept) · [Demos](#demos) · [Who Does What](#who-does-what-ai-and-human) · [Setup](#setup) · [MCP Tools](#mcp-tools) · [Risky Options](#risky-options) · [What It Protects](#what-it-protects-and-what-it-doesnt) · [Languages](#languages) · [CLI Reference](#cli-reference)
 
 ---
 
@@ -90,7 +90,7 @@ MCP client (stdio / Streamable HTTP)
 - **Auto-login (`browser_auto_login`)**: Picks an item by the URL's hostname and fetches the password right before typing. Supports one-step and two-step logins. For multiple accounts, choose with `id` (`MCP_KEY`, item name, email, etc.) or `--pick`.
 - **Forms with three or more fields**: When you save from a manual login, the fields that were filled (names only, no values) are recorded in `mcp_form`. Extra values such as a company ID are stored in hidden custom fields. They are filled in automatically from the next time.
 - **Confirmation fields**: "Re-enter password" fields are identified by their name and filled with the same value.
-- **Saving and overwriting**: Values typed during a manual login are remembered in memory only. When the login finishes, a "Review saved content" button appears. You check the content on a confirmation screen before saving. An existing item is overwritten, but notes, TOTP, and custom fields you created are kept.
+- **Saving and overwriting**: Values typed during a manual login are remembered in memory only. When the login finishes, a "Review before saving" (or "Review before overwriting") button appears. You check the content on a confirmation screen before saving. An existing item is overwritten, but notes, TOTP, and custom fields you created are kept.
 - **Account registration (`browser_register_account`)**: Passes the list of fields and the page's restrictions (character types, length, rule text) to the AI, which returns the values to type. The server generates the password and saves it to Bitwarden as "(unconfirmed)" before typing. The AI never sees the password. The AI submits the form, and once it confirms success, calls `confirm` to remove "(unconfirmed)". Error text the page shows after typing is returned to the AI so it can fix the input.
 - **Two-factor codes (`--allow-totp`)**: When an authenticator code field appears after the password is accepted, the code is taken from the password manager and typed once. SMS and email codes are not covered.
 - **Usage log**: Records auto-login, 2FA, handoff, save, and registration events in `playwright-usage-log.jsonl` in the same folder as the index. No values are recorded. View it with `usage-log`.
@@ -126,6 +126,24 @@ All of these are disabled by default (the last row's two options turn off protec
 | `--protect-secrets off` / `--handoff-reload off` | Turns off the protections that are on by default | The AI can again read passwords through the page |
 
 Even when pre-filling, items that were rejected and items that reached the retry limit get only their ID. If the field can't be identified, nothing is filled in.
+
+---
+
+## Languages
+
+| Language | Code | README |
+| --- | --- | --- |
+| English | `en` | [README.md](README.md) |
+| 日本語 (Japanese) | `ja` | [README.ja.md](README.ja.md) |
+| 简体中文 (Simplified Chinese) | `zh-CN` | [README.zh-CN.md](README.zh-CN.md) |
+| 한국어 (Korean) | `ko` | [README.ko.md](README.ko.md) |
+
+- **What is translated**: the handoff screens, dialogs, desktop and webhook notifications, and the notes written to saved password-manager items. MCP tool descriptions, tool results and CLI output are in English.
+- **At startup**: `--lang`, then `PLAYWRIGHT_DUALHEAD_LANG`, then the locale (`LC_ALL` / `LANG`), then English. Traditional Chinese locales such as `zh_TW` are not supported and get English; `--lang zh` selects `zh-CN`.
+- **On the remote handoff page**: pick a language from the list next to the URL. It applies to that page and to later handoffs while the server keeps running. The local window and macOS dialogs stay in the startup language.
+- **Login forms**: inputs and buttons are recognized by English, Japanese, Chinese (Simplified, and common Traditional words) and Korean wording.
+  - A box labeled only 验证码 or 인증번호 is usually for an SMS or picture code, so `--allow-totp` fills it only when the page names an authenticator app.
+- The Chinese and Korean translations and keywords have **not been proofread by native speakers**. Corrections are welcome.
 
 ---
 
@@ -276,7 +294,7 @@ In addition to the standard `@playwright/mcp` tools (except `browser_run_code_un
 | `--no-auto-ua` | Disables automatic fetching of the latest Chrome `User-Agent` |
 | `--pick <newest\|oldest>` | Selection policy when `id` is omitted and several accounts match (default: `newest`) |
 | `--wait-timeout <sec>` | Idle timeout in seconds for `handoff_to_human` (`5–45`, default: `20`) |
-| `--lang <en\|ja>` | Language for dialogs, overlays, and notifications (default: auto-detected from `LANG`) |
+| `--lang <en\|ja\|zh-CN\|ko>` | Language for handoff screens, dialogs, and notifications (default: auto-detected from `LANG`; see [Languages](#languages)) |
 | `--handoff-mode <auto\|local\|remote>` | Handoff method (default is `auto` when `--remote-url` / `--remote-tunnel` is set) |
 | `--remote-url <https://...>` | Public base URL for the one-time remote URL (`/s/<token>`), e.g. Tailscale Serve |
 | `--remote-tunnel <none\|cloudflare>` | Tunnel feature (`cloudflare` automatically starts a temporary `cloudflared tunnel --url`) |
@@ -303,7 +321,7 @@ In addition to the standard `@playwright/mcp` tools (except `browser_run_code_un
 | `PLAYWRIGHT_OUTPUT_DIR` | Default path for `--output-dir` |
 | `PLAYWRIGHT_AUTOLOGIN_DEFAULT_PICK` | Default for `--pick` (`newest` / `oldest`) |
 | `PLAYWRIGHT_HANDOFF_WAIT_SECONDS` | Default idle timeout in seconds for `--wait-timeout` |
-| `PLAYWRIGHT_DUALHEAD_LANG` | Display language (`en` / `ja`) |
+| `PLAYWRIGHT_DUALHEAD_LANG` | Display language (`en` / `ja` / `zh-CN` / `ko`) |
 | `PLAYWRIGHT_HANDOFF_MODE` | Default for `--handoff-mode` (`auto` / `local` / `remote`) |
 | `PLAYWRIGHT_REMOTE_URL` / `PLAYWRIGHT_REMOTE_TUNNEL` | Remote public base URL / tunnel setting |
 | `PLAYWRIGHT_REMOTE_PORT` / `PLAYWRIGHT_REMOTE_BIND` / `PLAYWRIGHT_REMOTE_TTL_SECONDS` | Remote HTTP bind port, address, and validity period (`60–900`) |

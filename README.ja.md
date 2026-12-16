@@ -1,6 +1,6 @@
 # playwright-mcp-dualhead
 
-[English](README.md) | [日本語](README.ja.md) | [アップデートログ](CHANGELOG.md)
+[English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [アップデートログ](CHANGELOG.md)
 
 ![playwright-mcp-dualhead](./assets/cover.jpg)
 
@@ -8,7 +8,7 @@
 
 [`@playwright/mcp`](https://www.npmjs.com/package/@playwright/mcp) をベースにした MCP サーバーです。普段は AI がヘッドレスブラウザで作業します。ログイン、CAPTCHA、2段階認証、取り返しのつかない操作など、人が判断すべき場面だけを、手元の窓かスマホに引き継ぎます。終わったら、ログイン状態ごと AI に戻します。
 
-> クイックリンク: [コンセプト](#コンセプト) · [動作デモ](#動作デモ) · [AIと人の分担](#aiと人の分担) · [セットアップ](#セットアップ) · [MCP ツール](#mcp-ツール) · [危険になりうるオプション](#危険になりうるオプション) · [守れること・守れないこと](#守れること守れないこと) · [CLI リファレンス](#cli-リファレンス)
+> クイックリンク: [コンセプト](#コンセプト) · [動作デモ](#動作デモ) · [AIと人の分担](#aiと人の分担) · [セットアップ](#セットアップ) · [MCP ツール](#mcp-ツール) · [危険になりうるオプション](#危険になりうるオプション) · [守れること・守れないこと](#守れること守れないこと) · [対応言語](#対応言語) · [CLI リファレンス](#cli-リファレンス)
 
 ---
 
@@ -126,6 +126,24 @@ MCP クライアント (stdio / Streamable HTTP)
 | `--protect-secrets off` / `--handoff-reload off` | 既定で有効な保護を外す | AI がページ経由でパスワードを読み出せる余地が戻る |
 
 入力して渡す場合でも、拒否された項目と回数の上限に達した項目には ID だけを入れます。欄を特定できないときは何も入れません。
+
+---
+
+## 対応言語
+
+| 言語 | コード | README |
+| --- | --- | --- |
+| English（英語） | `en` | [README.md](README.md) |
+| 日本語 | `ja` | [README.ja.md](README.ja.md) |
+| 简体中文（簡体字中国語） | `zh-CN` | [README.zh-CN.md](README.zh-CN.md) |
+| 한국어（韓国語） | `ko` | [README.ko.md](README.ko.md) |
+
+- **翻訳される範囲**: 引き継ぎの画面、ダイアログ、デスクトップ通知と Webhook 通知、パスワードマネージャーに保存する項目のメモ。MCP のツール説明・ツール結果・CLI の出力は英語です。
+- **起動時**: `--lang`、`PLAYWRIGHT_DUALHEAD_LANG`、ロケール（`LC_ALL` / `LANG`）の順に決まり、どれもなければ英語です。`zh_TW` などの繁体字ロケールは非対応のため英語になります。`--lang zh` は `zh-CN` です。
+- **スマホへの引き継ぎ画面**: URL の右の一覧から言語を選べます。その画面と、サーバーが動いている間の次回以降の引き継ぎに反映されます。手元の窓と macOS のダイアログは起動時の言語のままです。
+- **ログインフォームの判定**: 英語・日本語・中国語（簡体字と主な繁体字）・韓国語の文言で、入力欄とボタンを見分けます。
+  - 「验证码」「인증번호」とだけ書かれた欄は SMS や画像認証のことが多いため、`--allow-totp` は、ページに認証アプリの記載がある場合だけ入力します。
+- 中国語と韓国語の翻訳・判定キーワードは、**母語話者の校正を受けていません**。誤りの指摘を歓迎します。
 
 ---
 
@@ -276,7 +294,7 @@ await startMcpServer({
 | `--no-auto-ua` | 最新 Chrome `User-Agent` の自動取得を無効化 |
 | `--pick <newest\|oldest>` | `id` 省略時に複数アカウントがあった場合の選択方針（既定: `newest`） |
 | `--wait-timeout <sec>` | `handoff_to_human` 時の無操作タイムアウト秒数（`5〜45`、既定: `20`） |
-| `--lang <en\|ja>` | ダイアログ・オーバーレイ・通知の言語（既定: `LANG` から自動判定） |
+| `--lang <en\|ja\|zh-CN\|ko>` | 引き継ぎ画面・ダイアログ・通知の言語（既定: `LANG` から自動判定。[対応言語](#対応言語)） |
 | `--handoff-mode <auto\|local\|remote>` | 引き継ぎ方式（`--remote-url`/`--remote-tunnel` 指定時の既定は `auto`） |
 | `--remote-url <https://...>` | ワンタイムリモート URL（`/s/<token>`）の公開ベース URL（Tailscale Serve 等） |
 | `--remote-tunnel <none\|cloudflare>` | トンネル機能（`cloudflare` は一時的な `cloudflared tunnel --url` を自動起動） |
@@ -303,7 +321,7 @@ await startMcpServer({
 | `PLAYWRIGHT_OUTPUT_DIR` | `--output-dir` の既定パス |
 | `PLAYWRIGHT_AUTOLOGIN_DEFAULT_PICK` | `--pick` の既定値（`newest` / `oldest`） |
 | `PLAYWRIGHT_HANDOFF_WAIT_SECONDS` | `--wait-timeout` の既定秒数 |
-| `PLAYWRIGHT_DUALHEAD_LANG` | 表示言語（`en` / `ja`） |
+| `PLAYWRIGHT_DUALHEAD_LANG` | 表示言語（`en` / `ja` / `zh-CN` / `ko`） |
 | `PLAYWRIGHT_HANDOFF_MODE` | `--handoff-mode` の既定値（`auto` / `local` / `remote`） |
 | `PLAYWRIGHT_REMOTE_URL` / `PLAYWRIGHT_REMOTE_TUNNEL` | リモート公開ベース URL / トンネル設定 |
 | `PLAYWRIGHT_REMOTE_PORT` / `PLAYWRIGHT_REMOTE_BIND` / `PLAYWRIGHT_REMOTE_TTL_SECONDS` | リモート HTTP バインドポート・アドレス・有効秒数（`60〜900`） |

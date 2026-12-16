@@ -1,6 +1,6 @@
 # アップデートログ（Changelog）
 
-[README (English)](README.md) | [README (日本語)](README.ja.md)
+[README (English)](README.md) | [README (日本語)](README.ja.md) | [README (简体中文)](README.zh-CN.md) | [README (한국어)](README.ko.md)
 
 このファイルでは `playwright-mcp-dualhead` の主な変更履歴を新しい順にまとめています。
 
@@ -13,6 +13,10 @@
   - ワンタイム URL はすぐ無効になり、セッションも Bitwarden も保存しません。
   - AI の次のツール呼び出しは実行せず、拒否と理由に応じた次の行動を返します。
   - 利用記録には理由の種類だけを残します（`handoff_denied`）。メモは記録しません。
+- 簡体字中国語（`zh-CN`）と韓国語（`ko`）に対応しました。`--lang <en|ja|zh-CN|ko>` で指定できます。
+- リモート引き継ぎの画面で言語を切り替えられるようにしました。サーバーが動いている間は、次回の引き継ぎにも反映されます。
+- 自動ログインの判定（ログイン欄、確認欄、認証コード欄、CAPTCHA、ボタンなど）が、中国語と韓国語のサイトの文言にも対応しました。
+- README に簡体字中国語版と韓国語版を追加しました。中国語と韓国語の翻訳は母語話者の校正を受けていません。
 
 ---
 
