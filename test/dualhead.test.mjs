@@ -1965,7 +1965,8 @@ test('local handoff saves only from the separate confirmation window', async () 
   const site = nodeHttp.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(req.url.startsWith('/login')
-      ? `<form ${GOES_TO('/home')}><input type="email" name="email"><input type="password" name="password"><button>ログイン</button></form>`
+      // The padding keeps the form clear of the handoff banner, whose width depends on the platform's fonts.
+      ? `<form style="margin-top:150px" ${GOES_TO('/home')}><input type="email" name="email"><input type="password" name="password"><button>ログイン</button></form>`
       : '<p>home</p>');
   });
   await new Promise((r) => site.listen(0, '127.0.0.1', r));
