@@ -6,6 +6,15 @@
 
 ---
 
+## v0.10.1 (2026-12-17)
+
+### 配布
+- npm で公開しました。`npx -y playwright-mcp-dualhead` で起動できます。
+- GitHub の Release を公開すると、npm にも自動で公開されるようにしました（Trusted Publishing）。
+- 機能の変更はありません。
+
+---
+
 ## v0.10.0 (2026-12-16)
 
 ### 新機能
