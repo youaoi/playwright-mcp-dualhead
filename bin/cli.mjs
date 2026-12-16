@@ -92,7 +92,8 @@ Server options:
   --no-auto-ua               Disable automatic latest Chrome User-Agent resolution
   --pick <newest|oldest>     Multi-account selection when id is omitted (default: newest)
   --wait-timeout <sec>       Seconds to wait for human activity on handoff (5-45, default: 20)
-  --lang <en|ja>             Overlay & notification language (default: auto from LANG)
+  --lang <en|ja|zh-CN|ko>    Language of handoff screens, dialogs and notifications
+                             (default: auto from LANG). The remote handoff page can switch it
   --no-notify                Disable OS desktop notifications
   --no-startup-unlock        Do not prompt to unlock Bitwarden automatically on MCP startup
   --handoff-mode <mode>      Handoff mode: local (default), remote, or auto (first-touch race)

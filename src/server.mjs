@@ -522,7 +522,11 @@ async function runHumanHandoff({
       return await startRemoteHandoff({
         page,
         reason: bannerReason,
-        lang,
+        // A language picked on an earlier handoff page wins over the startup option.
+        lang: remoteConfig.lang ?? lang,
+        onLangChange: (next) => {
+          remoteConfig.lang = next;
+        },
         remoteUrl: remoteConfig.remoteUrl,
         remoteTunnel: remoteConfig.remoteTunnel,
         remotePort: remoteConfig.remotePort,

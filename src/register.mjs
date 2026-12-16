@@ -37,7 +37,7 @@ function collectRegistrationInputs({ mark, maxInputs, textLimit, ruleLimit }) {
     if (el.tagName === 'SELECT' || el.tagName === 'TEXTAREA') return true;
     const type = (el.getAttribute('type') || 'text').toLowerCase();
     const hint = `${el.name} ${el.id} ${el.placeholder}`;
-    return ['text', 'email', 'tel', 'number', 'url', 'password', 'date', 'search'].includes(type) && !/search|検索/i.test(hint) && type !== 'search';
+    return ['text', 'email', 'tel', 'number', 'url', 'password', 'date', 'search'].includes(type) && !/search|検索|搜索|搜尋|검색/i.test(hint) && type !== 'search';
   };
   // innerText leaves out what is not rendered (display:none, visibility:hidden) and input values.
   const visibleText = (root) => clip(root.innerText);
@@ -96,7 +96,7 @@ function collectRegistrationInputs({ mark, maxInputs, textLimit, ruleLimit }) {
   });
 
   // Rules written anywhere in the form, such as "8 or more characters, letters and digits".
-  const ruleRe = /文字|半角|全角|カナ|かな|英数|英字|数字|記号|大文字|小文字|以上|以内|以下|桁|characters?|letters?|digits?|numbers?|symbols?|upper|lower|special|at least|or more|maximum|minimum/i;
+  const ruleRe = /文字|半角|全角|カナ|かな|英数|英字|数字|記号|大文字|小文字|以上|以内|以下|桁|字符|字母|数字|符号|大写|小写|大寫|小寫|至少|\d ?[-~～到至] ?\d+ ?位|문자|숫자|기호|특수|대문자|소문자|영문|이상|이하|자리|characters?|letters?|digits?|numbers?|symbols?|upper|lower|special|at least|or more|maximum|minimum/i;
   const scope = all[0]?.form || all[0]?.closest('main') || document.body;
   const rules = [];
   const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);

@@ -215,15 +215,15 @@ async function detectChallenge(page) {
       const hint = `${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') || ''}`;
       const rect = el.getBoundingClientRect();
       const shown = rect.width > 0 && rect.height > 0 && window.getComputedStyle(el).visibility !== 'hidden';
-      return /captcha|画像認証/i.test(hint) && !el.value && shown;
+      return /captcha|画像認証|图形验证|圖形驗證|图片验证|圖片驗證|보안 ?문자|자동 ?입력 ?방지/i.test(hint) && !el.value && shown;
     });
   });
 }
 
 // "Type it again" inputs can be filled with the same value without asking anyone.
 const HINTS = {
-  confirm: 'confirm|re[-_ ]?enter|re[-_ ]?type|repeat|again|(password|passwd|pwd|mail)[-_]?2(?![a-z0-9])|確認|再入力|もう一度',
-  code: 'code|コード|otp|one[-_ ]?time|captcha',
+  confirm: 'confirm|re[-_ ]?enter|re[-_ ]?type|repeat|again|(password|passwd|pwd|mail)[-_]?2(?![a-z0-9])|確認|再入力|もう一度|确认|再次输入|再次輸入|重复|重複輸入|再输入|再一次|(?<!중복 ?)확인|재입력|다시 ?입력',
+  code: 'code|コード|otp|one[-_ ]?time|captcha|验证码|驗證碼|校验码|校驗碼|动态码|動態碼|인증 ?번호|인증 ?코드|코드|보안 ?문자',
 };
 
 /** Fill empty "confirm" inputs of the anchor's form with the password or the username. */
@@ -256,7 +256,7 @@ async function fillConfirmInputs(anchor, username, write = (locator, value) => l
             return {
               index,
               password: input.type === 'password' && el.type === 'password',
-              identifier: input.type !== 'password' && /mail|user|login|メール|ユーザ/i.test(hint),
+              identifier: input.type !== 'password' && /mail|user|login|メール|ユーザ|邮箱|郵箱|邮件|郵件|用户|用戶|账号|帳號|账户|帳戶|이메일|아이디|사용자/i.test(hint),
             };
           });
       },
@@ -282,7 +282,7 @@ export async function listLoginInputs(page) {
         const rect = el.getBoundingClientRect();
         const shown = rect.width > 0 && rect.height > 0 && window.getComputedStyle(el).visibility !== 'hidden';
         const hint = `${el.name} ${el.id} ${el.placeholder}`;
-        return types.includes(el.type) && shown && !el.disabled && !el.readOnly && !/search|検索/i.test(hint);
+        return types.includes(el.type) && shown && !el.disabled && !el.readOnly && !/search|検索|搜索|搜尋|검색/i.test(hint);
       })
       .slice(0, 10)
       .map((el, index) => {
@@ -334,7 +334,7 @@ async function inspectLoginForm(page, { ignoreCaptcha = false } = {}) {
       (el) =>
         isVisible(el) && !el.disabled && !el.readOnly &&
         // Left to the human, so it does not make the rest of the form unclear.
-        !(skipCaptcha && /captcha|画像認証/i.test(`${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') || ''}`)),
+        !(skipCaptcha && /captcha|画像認証|图形验证|圖形驗證|图片验证|圖片驗證|보안 ?문자|자동 ?입력 ?방지/i.test(`${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') || ''}`)),
     );
 
     const scoreCandidate = (el) => {
@@ -343,8 +343,8 @@ async function inspectLoginForm(page, { ignoreCaptcha = false } = {}) {
       const hint = `${el.name || ''} ${el.id || ''} ${el.placeholder || ''}`.toLowerCase();
       if (ac === 'username' || ac === 'email') return 100;
       if (type === 'email') return 90;
-      if (/search|query|keyword|検索|キーワード|q\b/.test(hint)) return -100;
-      if (/user|email|login|account|mail|id/.test(hint)) return 80;
+      if (/search|query|keyword|検索|キーワード|搜索|搜尋|关键词|關鍵字|검색|키워드|q\b/.test(hint)) return -100;
+      if (/user|email|login|account|mail|id|用户|用戶|账号|帳號|账户|帳戶|邮箱|郵箱|手机号|手機號|이메일|아이디|사용자|계정/.test(hint)) return 80;
       return pw ? 10 : 0;
     };
 
@@ -382,7 +382,7 @@ async function inspectLoginForm(page, { ignoreCaptcha = false } = {}) {
       pwInputs.some((el) => el !== pw && isConfirm(el)) &&
       (/register|sign[-_]?up|registration|join|entry/i.test(window.location.pathname) ||
         Array.from(box?.querySelectorAll('button, input[type="submit"]') || []).some((b) =>
-          /sign\s*up|register|create\s.*account|登録|アカウント.*作成/i.test(`${b.innerText || ''} ${b.value || ''}`),
+          /sign\s*up|register|create\s.*account|登録|アカウント.*作成|注 *册|註 *冊|创建.*账|建立.*帳|회원 ?가입|가입하기|계정.*만들/i.test(`${b.innerText || ''} ${b.value || ''}`),
         ));
     // Decide on names alone only when every empty input is accounted for.
     const unexplained =
@@ -404,12 +404,18 @@ async function inspectLoginForm(page, { ignoreCaptcha = false } = {}) {
     if (buttons.length === 1) {
       submitBtn = buttons[0];
     } else if (buttons.length > 1) {
+      // Mode tabs and social logins say "log in" too.
+      const other = /短信|验证码登录|密码登录|账号登录|帐号登录|扫码|掃碼|微信|支付宝|QQ|카카오|네이버/;
       submitBtn =
-        buttons.find((b) =>
-          /log\s*in|sign\s*in|submit|continue|next|ログイン|サインイン|次へ|進む|送信/i.test(
-            `${b.innerText || ''} ${b.value || ''}`,
-          ),
-        ) || buttons[0];
+        buttons.find((b) => /^\s*(登 *录|登 *入|로그인)\s*$/.test(b.innerText || b.value || '')) ||
+        buttons.find((b) => {
+          const text = `${b.innerText || ''} ${b.value || ''}`;
+          return (
+            /log\s*in|sign\s*in|submit|continue|next|ログイン|サインイン|次へ|進む|送信|登 *录|登 *入|下一步|继续|繼續|提 *交|로그인|다음|계속|제출/i.test(text) &&
+            !other.test(text)
+          );
+        }) ||
+        buttons[0];
     }
 
     const token = `mcp-${Math.random().toString(36).slice(2, 10)}`;
@@ -448,13 +454,18 @@ async function submitFrom(page, inputLocator) {
       const rect = el.getBoundingClientRect();
       return !el.disabled && rect.width > 0 && rect.height > 0;
     });
+    const other = /短信|验证码登录|密码登录|账号登录|帐号登录|扫码|掃碼|微信|支付宝|QQ|카카오|네이버/;
     const button =
       buttons.length > 1
-        ? buttons.find((b) =>
-            /log\s*in|sign\s*in|submit|continue|next|ログイン|サインイン|次へ|進む|送信/i.test(
-              `${b.innerText || ''} ${b.value || ''}`,
-            ),
-          ) || buttons[0]
+        ? buttons.find((b) => /^\s*(登 *录|登 *入|로그인)\s*$/.test(b.innerText || b.value || '')) ||
+          buttons.find((b) => {
+            const text = `${b.innerText || ''} ${b.value || ''}`;
+            return (
+              /log\s*in|sign\s*in|submit|continue|next|ログイン|サインイン|次へ|進む|送信|登 *录|登 *入|下一步|继续|繼續|提 *交|로그인|다음|계속|제출/i.test(text) &&
+              !other.test(text)
+            );
+          }) ||
+          buttons[0]
         : buttons[0];
     button?.setAttribute('data-mcp-autologin-submit', mark);
     return Boolean(button);
@@ -725,8 +736,11 @@ async function findTotpInput(page) {
   const found = await settleWithin(
     page.evaluate((mark) => {
       const codeRe =
-        /(^|[^a-z0-9])(otp|totp|2fa|mfa|one[-_\s]?time|auth[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|authenticator|two[-_\s]?factor)(?=$|[^a-z0-9])|認証コード|確認コード|ワンタイム|セキュリティコード|2段階|二段階/i;
-      const elsewhereRe = /sms|text message|e-?mail|メール|ショートメッセージ|電話/i;
+        /(^|[^a-z0-9])(otp|totp|2fa|mfa|one[-_\s]?time|auth[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|authenticator|two[-_\s]?factor)(?=$|[^a-z0-9])|認証コード|確認コード|ワンタイム|セキュリティコード|2段階|二段階|身份验证器|身分驗證器|验证器|驗證器|动态口令|動態密碼|两步验证|兩步驟驗證|2 ?단계/i;
+      // These alone are usually an SMS or picture code: taken only when the page names an authenticator.
+      const vagueCodeRe = /验证码|驗證碼|认证码|認證碼|动态码|動態碼|인증 ?번호|인증 ?코드|보안 ?코드/;
+      const appRe = /authenticator|身份验证器|身分驗證器|验证器|驗證器|动态口令|動態密碼|两步验证|兩步驟驗證|인증 ?앱|OTP ?앱/i;
+      const elsewhereRe = /sms|text message|e-?mail|メール|ショートメッセージ|電話|短信|簡訊|邮件|郵件|邮箱|郵箱|手机号|手機號|电话|문자 ?메시지|문자로|이메일|메일|휴대폰 ?번호|전화|看不清|换一张|換一張|发送|發送|获取验证码|獲取驗證碼|尾号|尾號|발송|전송|图形验证|圖形驗證|图片验证|圖片驗證|보안 ?문자|자동 ?입력 ?방지/i;
       const shown = (el) => {
         const rect = el.getBoundingClientRect();
         const style = window.getComputedStyle(el);
@@ -738,7 +752,10 @@ async function findTotpInput(page) {
       const hintOf = (el) =>
         `${el.getAttribute('autocomplete') || ''} ${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') || ''} ${el.labels?.[0]?.innerText || ''}`;
       const codes = candidates.filter(
-        (el) => (el.getAttribute('autocomplete') || '').toLowerCase().includes('one-time-code') || codeRe.test(hintOf(el)),
+        (el) =>
+          (el.getAttribute('autocomplete') || '').toLowerCase().includes('one-time-code') ||
+          codeRe.test(hintOf(el)) ||
+          (vagueCodeRe.test(hintOf(el)) && appRe.test(document.body.innerText.slice(0, 2000))),
       );
       if (codes.length !== 1) return null;
       const el = codes[0];

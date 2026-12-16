@@ -746,7 +746,7 @@ export async function saveCredentialToBitwardenAsync({
   const displayName =
     name ||
     String(title || '')
-      .replace(/\s*[-|–—:｜]\s*(ログイン|サインイン|log\s*in|sign\s*in|login|signin).*$/i, '')
+      .replace(/\s*[-|–—:｜]\s*(ログイン|サインイン|log\s*in|sign\s*in|login|signin|登录|登入|로그인).*$/i, '')
       .trim() ||
     parsedUrl.hostname.replace(/^www\./, '');
 

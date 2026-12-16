@@ -17,6 +17,7 @@ import {
   findMatchingEntries,
   isAllowedLoginUrl,
   performAutoLogin,
+  listLoginInputs,
   selectBitwardenEntry,
   selectCredentialEntry,
 } from '../src/auto-login.mjs';
@@ -41,7 +42,7 @@ import {
 import { redactText, redactToolResult, rememberPassword, watchPassword } from '../src/redact.mjs';
 import { createLoginGuard, loginGuardPath, resetLoginGuard } from '../src/login-guard.mjs';
 import { renderSavePreviewHtml } from '../src/save-preview.mjs';
-import { getMessages } from '../src/i18n.mjs';
+import { LANGS, getMessages, resolveLang } from '../src/i18n.mjs';
 import { openHandoffWindow } from '../src/handoff.mjs';
 import { hasConflictingExtra, mergeItemFields, planCustomFields } from '../src/login-form.mjs';
 import {
@@ -2647,4 +2648,172 @@ test('a refused 2FA code is not filled again on the next login', async () => {
   } finally {
     cleanup();
   }
+});
+
+test('every language has the same messages', () => {
+  const shape = (msg) =>
+    Object.entries(msg)
+      .map(([key, value]) => `${key}:${typeof value === 'object' ? Object.keys(value).join() : typeof value}`)
+      .sort();
+  assert.deepEqual(LANGS, ['en', 'ja', 'zh-CN', 'ko']);
+  for (const lang of LANGS) assert.deepEqual(shape(getMessages(lang)), shape(getMessages('en')), lang);
+});
+
+test('the language comes from --lang, then the environment, then the locale', () => {
+  const keys = ['PLAYWRIGHT_DUALHEAD_LANG', 'LC_ALL', 'LANG'];
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const withEnv = (env, explicit) => {
+    for (const key of keys) delete process.env[key];
+    Object.assign(process.env, env);
+    return resolveLang(explicit);
+  };
+  try {
+    for (const [locale, expected] of [
+      ['ja_JP.UTF-8', 'ja'], ['ko_KR.UTF-8', 'ko'], ['zh_CN.UTF-8', 'zh-CN'], ['zh_SG', 'zh-CN'], ['zh-Hans-CN', 'zh-CN'],
+      ['Japanese_Japan.932', 'ja'], ['zh_TW.UTF-8', 'en'], ['zh_HK', 'en'], ['zh-Hant-TW', 'en'], ['fr_FR.UTF-8', 'en'], ['C', 'en'],
+    ]) {
+      assert.equal(withEnv({ LANG: locale }), expected, locale);
+    }
+    assert.equal(withEnv({ LANG: 'ja_JP' }, 'zh'), 'zh-CN');
+    assert.equal(withEnv({ LANG: 'ja_JP' }, 'ZH-cn'), 'zh-CN');
+    assert.equal(withEnv({ LANG: 'ja_JP', PLAYWRIGHT_DUALHEAD_LANG: 'ko' }), 'ko');
+    assert.equal(withEnv({ LANG: 'ja_JP', PLAYWRIGHT_DUALHEAD_LANG: 'ko' }, 'en'), 'en');
+    assert.equal(withEnv({ LANG: 'ko_KR' }, 'unknown'), 'ko');
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('the remote handoff page switches language and the next handoff keeps it', async () => {
+  const browser = await chromium.launch({ headless: true });
+  const picked = [];
+  let handle;
+  try {
+    const page = await (await browser.newContext()).newPage();
+    await page.setContent('<p>target</p>');
+    const start = (options) => startRemoteHandoff({ page, remoteBind: '127.0.0.1', ttlSeconds: 120, ...options });
+    handle = await start({ lang: 'ja', reason: getMessages('ja').defaultLoginReason, onLangChange: (lang) => picked.push(lang) });
+
+    const viewer = await (await browser.newContext({ viewport: { width: 360, height: 700 } })).newPage();
+    const errors = [];
+    viewer.on('pageerror', (err) => errors.push(err.message));
+    await viewer.goto(handle.shareUrl);
+    await viewer.waitForFunction(() => !document.getElementById('url-bar').dataset.i18n);
+
+    for (const lang of ['zh-CN', 'ko', 'en', 'ja']) {
+      const msg = getMessages(lang);
+      await viewer.selectOption('#lang-select', lang);
+      await viewer.waitForFunction((code) => document.documentElement.lang === code, lang);
+      assert.equal(await viewer.textContent('#done-btn'), msg.buttonLabel);
+      assert.equal(await viewer.textContent('#status-msg'), msg.remoteBannerPending(msg.defaultLoginReason));
+      assert.equal(await viewer.getAttribute('#text-input', 'placeholder'), msg.remoteInputPlaceholder);
+      assert.equal(await viewer.textContent('[data-deny-reason="not_now"]'), msg.denyReasons.not_now);
+      assert.equal(await viewer.textContent('#url-bar'), 'about:blank');
+    }
+    await viewer.selectOption('#lang-select', 'ko');
+    await viewer.waitForFunction(() => document.documentElement.lang === 'ko');
+    assert.equal(picked.at(-1), 'ko');
+    assert.deepEqual(errors, []);
+
+    await viewer.click('#done-btn');
+    await viewer.locator('#overlay.show').waitFor();
+    assert.equal(await viewer.textContent('#overlay-title'), getMessages('ko').remoteCompletedTitle);
+    await handle.waitForProgress(5);
+    getRemoteHandoffState();
+
+    // Text from the AI is never translated, and cannot break out of the page script.
+    const reason = '</script><script>window.injected = 1</script>';
+    handle = await start({ lang: picked.at(-1), reason });
+    await viewer.goto(handle.shareUrl);
+    assert.equal(await viewer.getAttribute('html', 'lang'), 'ko');
+    assert.equal(await viewer.textContent('#status-msg'), getMessages('ko').remoteBannerPending(reason));
+    assert.equal(await viewer.evaluate(() => window.injected), undefined);
+    await viewer.click('#done-btn');
+    await handle.waitForProgress(5);
+    getRemoteHandoffState();
+  } finally {
+    await handle?.cancel();
+    await browser.close();
+  }
+});
+
+const CJK_LOGINS = {
+  '/zh': `<form ${SHOW_SUBMITTED}><input name="f0" placeholder="搜索"><input name="f1" placeholder="公司代码">
+    <input name="f2" placeholder="手机号/账号"><input type="password" name="f3" placeholder="密码">
+    <button type="submit" formnovalidate name="help" value="x" hidden></button>
+    <button type="button">帮助</button><button type="submit">登 录</button></form>`,
+  '/zh-short': `<form onsubmit="event.preventDefault(); document.title = event.submitter.textContent; this.remove()">
+    <input name="f1" placeholder="邮箱"><input type="password" name="f2" placeholder="密码">
+    <button type="submit">密码登录</button><button type="submit">微信登录</button><button type="submit">免费注册</button>
+    <button type="submit">登 录</button></form>`,
+  '/ko': `<form onsubmit="event.preventDefault(); document.title = event.submitter.textContent; this.remove()">
+    <label>아이디 <input name="f1"></label><label>비밀번호 <input type="password" name="f2"></label>
+    <button type="submit">중복확인</button><button type="submit">로그인</button></form>`,
+};
+
+test('Chinese and Korean login forms are read and submitted', async () => {
+  await withSite(CJK_LOGINS, async (page) => {
+    await page.goto('https://cjk.example/ko');
+    const korean = await performAutoLogin(page, { name: 's', username: 'u@example.com' }, { resolvePassword: async () => 'pw-ko-1' });
+    assert.equal(korean.reason, 'submitted');
+    assert.equal(await page.title(), '로그인');
+
+    await page.goto('https://cjk.example/zh');
+    const listed = await listLoginInputs(page);
+    // The search box is not offered as a login input.
+    assert.deepEqual(listed.map((i) => i.name), ['f1', 'f2', 'f3']);
+    const chinese = await performAutoLogin(page, { name: 's', username: 'u@example.com' }, { resolvePassword: async () => 'pw-zh-1' });
+    assert.equal(chinese.reason, 'needs_mapping');
+
+    await page.goto('https://cjk.example/zh-short');
+    const short = await performAutoLogin(page, { name: 's', username: 'u@example.com' }, { resolvePassword: async () => 'pw-zh-2' });
+    assert.equal(short.reason, 'submitted');
+    assert.equal(await page.title(), '登 录');
+  });
+});
+
+test('Chinese and Korean sign-up forms are not mistaken for a plain login', async () => {
+  for (const [button, again] of [['注册', '确认密码'], ['회원가입', '비밀번호 확인']]) {
+    const body = `<form><input type="email" name="email"><input type="password" name="a1">
+      <input type="password" name="a2" placeholder="${again}"><button type="submit">${button}</button></form>`;
+    await withSite({ '/login': body }, async (page) => {
+      await page.goto('https://cjk.example/login');
+      const outcome = await performAutoLogin(page, { name: 's', username: 'a@example.com' }, { resolvePassword: async () => 'pw-1234' });
+      assert.equal(outcome.reason, 'needs_mapping', button);
+    });
+  }
+});
+
+test('Chinese and Korean 2FA pages take the code only when it comes from the authenticator', async () => {
+  const entry = { ...GUARDED, hosts: ['totp.example'], hasTotp: true };
+  const run = async (label, placeholder) => {
+    let asked = 0;
+    const otp = `<p>${label}</p><form onsubmit="event.preventDefault(); location.href = '/home'">
+      <input name="f1" placeholder="${placeholder}"><button type="submit">提交</button></form>`;
+    await withSite({ '/login': TOTP_LOGIN, '/otp': otp, '/home': '<p>home</p>' }, async (page) => {
+      await page.goto('https://totp.example/login');
+      await performAutoLogin(page, entry, {
+        resolvePassword: async () => 'pw-totp-3',
+        resolveTotp: async () => { asked += 1; return '123456'; },
+      });
+    });
+    return asked;
+  };
+  assert.equal(await run('请打开身份验证器', '验证码'), 1);
+  assert.equal(await run('인증 앱의 코드를 입력하세요', '인증번호'), 1);
+  assert.equal(await run('验证码已通过短信发送', '验证码'), 0);
+  // A code box that does not say where the code comes from is left alone.
+  assert.equal(await run('请输入验证码', '请输入验证码'), 0);
+  assert.equal(await run('验证码已发送至您的手机 138****0000', '请输入验证码'), 0);
+  assert.equal(await run('휴대폰으로 전송된 인증번호를 입력하세요', '인증번호'), 0);
+  assert.equal(await run('看不清？换一张', '验证码'), 0);
+  assert.equal(await run('문자 메시지로 보낸 번호', '인증번호'), 0);
+});
+
+test('a login title in Chinese or Korean is not part of the item name', () => {
+  assert.equal(deriveItemName({ title: '知乎 - 登录', url: 'https://zhihu.example/signin' }), '知乎');
+  assert.equal(deriveItemName({ title: '로그인 | 네이버', url: 'https://naver.example/login' }), '네이버');
 });

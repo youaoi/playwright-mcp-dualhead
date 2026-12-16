@@ -1,5 +1,9 @@
 const MESSAGES = {
   en: {
+    languageName: 'English',
+    remoteLanguageLabel: 'Language',
+    remoteLoading: 'Loading...',
+    remoteToggleVisibility: 'Show or hide the text',
     bannerPending: (reason) =>
       `${reason} — Click "Done & Close" or close this window when finished`,
     bannerDone: 'Action completed! You can close this window and return to chat.',
@@ -82,6 +86,10 @@ const MESSAGES = {
     saveBwSaveFailed: (msg) => `Session saved, but Bitwarden save failed: ${msg}`,
   },
   ja: {
+    languageName: '日本語',
+    remoteLanguageLabel: '言語',
+    remoteLoading: '読み込み中...',
+    remoteToggleVisibility: '文字の表示を切り替える',
     bannerPending: (reason) =>
       `${reason} — 完了したら「完了して閉じる」を押すかウィンドウを閉じてください`,
     bannerDone: '操作完了を検知しました！このウィンドウを閉じてチャットへ戻ってください',
@@ -162,15 +170,193 @@ const MESSAGES = {
     saveBwSavedUpdated: (host) => `セッションを保存し、${host} の Bitwarden 項目を上書き更新しました。`,
     saveBwSaveFailed: (msg) => `セッションは保存しましたが、Bitwarden への保存に失敗しました: ${msg}`,
   },
+  'zh-CN': {
+    languageName: '简体中文',
+    remoteLanguageLabel: '语言',
+    remoteLoading: '加载中...',
+    remoteToggleVisibility: '显示或隐藏文字',
+    bannerPending: (reason) => `${reason} — 完成后请点击“完成并关闭”，或直接关闭窗口`,
+    bannerDone: '已检测到操作完成！请关闭此窗口并返回聊天',
+    buttonLabel: '完成并关闭',
+    buttonSaving: '正在保存...',
+    notifyNeedAction: (reason) => `需要人工操作（${reason}）。请在打开的浏览器中处理。`,
+    notifyDone: '已检测到操作完成。请关闭浏览器窗口并返回聊天。',
+    defaultHandoffReason: '需要手动操作或验证',
+    defaultLoginReason: '手动登录',
+    defaultChallengeReason: '完成安全验证',
+    registerPendingSuffix: '（未确认）',
+    registerPendingNote: (at) => `由 AI 于 ${at} 在注册过程中创建。账号是否注册成功尚未确认。`,
+    registerConfirmedNote: (at) => `由 AI 在注册过程中创建。AI 已于 ${at} 确认账号注册成功。`,
+    defaultBwManualReason: 'Bitwarden 未解锁，改为手动登录',
+    bwUnlockTitle: '需要解锁 Bitwarden',
+    bwUnlockPrompt: (itemName) =>
+      `Bitwarden 会话已锁定或已过期。\n请输入主密码以使用“${itemName}”登录（仅将临时会话密钥保存到 macOS 钥匙串）：`,
+    bwStartupUnlockPrompt:
+      '已启用 Bitwarden 集成，但没有可用的 Bitwarden 会话。\n如需现在解锁，请输入主密码（仅将临时会话密钥保存到 macOS 钥匙串）：',
+    bwUnlockCancel: '取消',
+    bwUnlockLater: '稍后',
+    bwUnlockManual: '手动登录',
+    bwUnlockConfirm: '解锁',
+    bwUnlockNotify: (itemName) => `“${itemName}”自动登录需要解锁 Bitwarden，请在对话框中输入主密码。`,
+    bwStartupUnlockNotify: 'MCP 启动时 Bitwarden 处于锁定状态。请在对话框中输入主密码解锁。',
+    remoteTitle: 'Playwright MCP — 远程操作',
+    remoteBannerPending: (reason) => `${reason} — 操作完成后请点击“完成并关闭”`,
+    remoteInputPlaceholder: '输入或粘贴文字 / 两步验证码...',
+    buttonDeny: '拒绝',
+    denyTitle: '要拒绝这次登录请求吗？',
+    denyReasons: {
+      '': '不说明理由',
+      no_account: '我没有账号',
+      not_now: '现在无法确认',
+      skip_login: '不登录，直接继续',
+      suspicious: '我不清楚这个请求',
+      rejected: '网站拒绝了我的登录',
+    },
+    denyNotePlaceholder: '给 AI 的留言（选填）',
+    denySend: '拒绝并发送',
+    denyBack: '返回',
+    remoteDeniedTitle: '已拒绝',
+    remoteDeniedBody: '请返回聊天并回复 AI，AI 会收到你的回答。',
+    remoteSendText: '发送',
+    remoteCompletedTitle: '操作已完成',
+    remoteCompletedBody: '会话已保存。可以关闭此标签页并返回聊天。',
+    remoteExpiredTitle: '会话已过期',
+    remoteExpiredBody: '此一次性链接已过期或已被取消。',
+    remoteBusyTitle: '其他设备正在操作',
+    remoteBusyBody: '已有另一个浏览器窗口连接到此远程会话。',
+    remoteViewDesktop: '电脑视图',
+    remoteViewMobile: '手机视图',
+    remoteFocusPrefix: '当前输入：',
+    remoteInputFieldFallback: '输入框',
+    remoteTapFieldHint: '先点按上方输入框，再在这里输入...',
+    saveBwCreateBtn: '保存前确认',
+    saveBwOverwriteBtn: '覆盖前确认',
+    saveBwSavingBtn: '检查中...',
+    previewTitle: '将保存到 Bitwarden 的内容',
+    previewConfirm: '保存并完成',
+    previewBack: '返回',
+    previewShow: '显示',
+    previewAction: '保存方式',
+    previewCreate: '新建项目',
+    previewUpdate: '覆盖现有项目',
+    previewName: '项目名称',
+    previewFolder: '文件夹',
+    previewUser: '用户名',
+    previewPassword: '密码',
+    previewNone: '（无）',
+    previewNote: '为便于自动登录，输入框的指定信息（不含值）也会一并保存。',
+    previewFailed: (msg) => `无法准备保存内容：${msg}`,
+    saveBwCreateHint: (host) => `要将 ${host} 的登录信息保存到 Bitwarden 吗？`,
+    saveBwOverwriteHint: (name) => `将覆盖现有的 Bitwarden 项目“${name}”`,
+    saveBwSavedCreated: (host) => `会话和 ${host} 的登录信息已保存到 Bitwarden。`,
+    saveBwSavedUpdated: (host) => `会话已保存，${host} 的 Bitwarden 项目已覆盖更新。`,
+    saveBwSaveFailed: (msg) => `会话已保存，但保存到 Bitwarden 失败：${msg}`,
+  },
+  ko: {
+    languageName: '한국어',
+    remoteLanguageLabel: '언어',
+    remoteLoading: '불러오는 중...',
+    remoteToggleVisibility: '입력 내용 표시 또는 숨기기',
+    bannerPending: (reason) => `${reason} — 끝나면 "완료하고 닫기"를 누르거나 창을 닫아 주세요`,
+    bannerDone: '작업 완료를 감지했습니다! 이 창을 닫고 채팅으로 돌아가 주세요',
+    buttonLabel: '완료하고 닫기',
+    buttonSaving: '저장 중...',
+    notifyNeedAction: (reason) => `사람의 조작이 필요합니다(${reason}). 열린 브라우저에서 처리해 주세요.`,
+    notifyDone: '작업 완료를 감지했습니다. 브라우저 창을 닫고 채팅으로 돌아가 주세요.',
+    defaultHandoffReason: '직접 조작 또는 인증 필요',
+    defaultLoginReason: '직접 로그인',
+    defaultChallengeReason: '보안 인증 처리',
+    registerPendingSuffix: ' (미확인)',
+    registerPendingNote: (at) => `${at}에 AI가 회원가입 중에 만든 항목입니다. 가입이 완료되었는지는 아직 확인되지 않았습니다.`,
+    registerConfirmedNote: (at) => `AI가 회원가입 중에 만든 항목입니다. ${at}에 AI가 가입 완료를 확인했습니다.`,
+    defaultBwManualReason: 'Bitwarden이 잠겨 있어 직접 로그인',
+    bwUnlockTitle: 'Bitwarden 잠금 해제가 필요합니다',
+    bwUnlockPrompt: (itemName) =>
+      `Bitwarden 세션이 잠겨 있거나 만료되었습니다.\n"${itemName}"(으)로 로그인하려면 마스터 비밀번호를 입력해 주세요(임시 세션 키만 macOS 키체인에 저장합니다):`,
+    bwStartupUnlockPrompt:
+      'Bitwarden 연동이 켜져 있지만 사용할 수 있는 세션이 없습니다.\n지금 잠금을 해제하려면 마스터 비밀번호를 입력해 주세요(임시 세션 키만 macOS 키체인에 저장합니다):',
+    bwUnlockCancel: '취소',
+    bwUnlockLater: '나중에',
+    bwUnlockManual: '직접 로그인',
+    bwUnlockConfirm: '잠금 해제',
+    bwUnlockNotify: (itemName) => `"${itemName}" 자동 로그인에 Bitwarden 잠금 해제가 필요합니다. 대화 상자에 마스터 비밀번호를 입력해 주세요.`,
+    bwStartupUnlockNotify: 'Bitwarden이 잠긴 상태로 MCP가 시작되었습니다. 대화 상자에서 잠금을 해제할 수 있습니다.',
+    remoteTitle: 'Playwright MCP — 원격 조작',
+    remoteBannerPending: (reason) => `${reason} — 조작을 마치면 "완료하고 닫기"를 눌러 주세요`,
+    remoteInputPlaceholder: '텍스트 / 2단계 인증 코드를 입력하거나 붙여넣기...',
+    buttonDeny: '거부',
+    denyTitle: '이 로그인 요청을 거부할까요?',
+    denyReasons: {
+      '': '이유를 알리지 않음',
+      no_account: '계정이 없음',
+      not_now: '지금은 확인할 수 없음',
+      skip_login: '로그인하지 않고 계속 진행',
+      suspicious: '모르는 요청임',
+      rejected: '사이트가 로그인을 거부함',
+    },
+    denyNotePlaceholder: 'AI에게 남길 메모(선택)',
+    denySend: '거부하고 보내기',
+    denyBack: '뒤로',
+    remoteDeniedTitle: '거부했습니다',
+    remoteDeniedBody: '채팅으로 돌아가 AI에게 답장해 주세요. AI에게 답변이 전달됩니다.',
+    remoteSendText: '전송',
+    remoteCompletedTitle: '작업이 완료되었습니다',
+    remoteCompletedBody: '세션을 저장했습니다. 이 탭을 닫고 채팅으로 돌아가 주세요.',
+    remoteExpiredTitle: '세션이 만료되었습니다',
+    remoteExpiredBody: '이 일회용 링크는 만료되었거나 취소되었습니다.',
+    remoteBusyTitle: '다른 기기에서 조작 중입니다',
+    remoteBusyBody: '이미 다른 브라우저 창이 이 원격 세션에 연결되어 있습니다.',
+    remoteViewDesktop: 'PC 화면',
+    remoteViewMobile: '모바일 화면',
+    remoteFocusPrefix: '입력 중:',
+    remoteInputFieldFallback: '입력란',
+    remoteTapFieldHint: '위의 입력란을 누른 뒤 여기에 입력하세요...',
+    saveBwCreateBtn: '저장 내용 확인',
+    saveBwOverwriteBtn: '덮어쓸 내용 확인',
+    saveBwSavingBtn: '확인 중...',
+    previewTitle: 'Bitwarden에 저장할 내용',
+    previewConfirm: '이대로 저장하고 완료',
+    previewBack: '뒤로',
+    previewShow: '표시',
+    previewAction: '저장 방식',
+    previewCreate: '새 항목 만들기',
+    previewUpdate: '기존 항목 덮어쓰기',
+    previewName: '항목 이름',
+    previewFolder: '폴더',
+    previewUser: '사용자 이름',
+    previewPassword: '비밀번호',
+    previewNone: '(없음)',
+    previewNote: '자동 로그인에 쓰기 위해 입력란 지정 정보(값은 제외)도 함께 저장합니다.',
+    previewFailed: (msg) => `저장 내용을 준비하지 못했습니다: ${msg}`,
+    saveBwCreateHint: (host) => `${host}의 로그인 정보를 Bitwarden에 저장할까요?`,
+    saveBwOverwriteHint: (name) => `기존 Bitwarden 항목 "${name}"을(를) 덮어씁니다`,
+    saveBwSavedCreated: (host) => `세션과 ${host}의 로그인 정보를 Bitwarden에 저장했습니다.`,
+    saveBwSavedUpdated: (host) => `세션을 저장하고 ${host}의 Bitwarden 항목을 덮어썼습니다.`,
+    saveBwSaveFailed: (msg) => `세션은 저장했지만 Bitwarden 저장에 실패했습니다: ${msg}`,
+  },
 };
 
+export const LANGS = Object.freeze(Object.keys(MESSAGES));
+
+/** The supported language a tag or locale name stands for, or null. */
+export function normalizeLang(raw) {
+  // "ko_KR.UTF-8@x" -> "ko-kr"
+  const tag = String(raw ?? '').trim().toLowerCase().split(/[.@]/)[0].replaceAll('_', '-');
+  const [language, region] = tag.split('-');
+  if (language === 'ja' || language === 'ko' || language === 'en') return language;
+  // Traditional Chinese is not supported; a bare "zh" or a Simplified region is.
+  if (language === 'zh' && (region === undefined || ['cn', 'sg', 'hans'].includes(region))) return 'zh-CN';
+  return null;
+}
+
 export function resolveLang(explicitLang) {
-  const raw = (explicitLang || process.env.PLAYWRIGHT_DUALHEAD_LANG || '').trim().toLowerCase();
-  if (raw === 'ja' || raw === 'en') return raw;
-  const locale = (process.env.LC_ALL || process.env.LANG || '').toLowerCase();
-  return locale.startsWith('ja') ? 'ja' : 'en';
+  const explicit = normalizeLang(explicitLang || process.env.PLAYWRIGHT_DUALHEAD_LANG);
+  if (explicit) return explicit;
+  const locale = process.env.LC_ALL || process.env.LANG || '';
+  // "Japanese_Japan.932" and the like still count, as they always have.
+  return normalizeLang(locale) ?? (/^ja/i.test(locale) ? 'ja' : 'en');
 }
 
 export function getMessages(lang) {
-  return MESSAGES[lang === 'ja' ? 'ja' : 'en'];
+  return MESSAGES[normalizeLang(lang) ?? 'en'];
 }

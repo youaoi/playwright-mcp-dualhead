@@ -25,8 +25,8 @@ export function normalizeHostKey(rawUrl) {
 export function deriveItemName({ title, url }) {
   const host = normalizeHostKey(url);
   const cleanTitle = String(title || '')
-    .replace(/\s*[-|–—:｜]\s*(ログイン|サインイン|log\s*in|sign\s*in|login|signin).*$/i, '')
-    .replace(/^(ログイン|サインイン|log\s*in|sign\s*in)\s*[-|–—:｜]\s*/i, '')
+    .replace(/\s*[-|–—:｜]\s*(ログイン|サインイン|log\s*in|sign\s*in|login|signin|登录|登入|로그인).*$/i, '')
+    .replace(/^(ログイン|サインイン|log\s*in|sign\s*in|登录|登入|로그인)\s*[-|–—:｜]\s*/i, '')
     .trim();
   if (cleanTitle && cleanTitle.length <= 48 && !/^https?:\/\//i.test(cleanTitle)) {
     return cleanTitle;

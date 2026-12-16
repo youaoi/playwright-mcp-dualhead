@@ -15,7 +15,7 @@ const MAX_FIELDS = 10;
 export function collectLoginFields() {
   const otpRe =
     /(^|[^a-z0-9])(otp|totp|2fa|mfa|one[-_\s]?time|auth[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|sms[-_\s]?code)(?=$|[^a-z0-9])/i;
-  const skipRe = /captcha|search|検索|認証コード|確認コード/i;
+  const skipRe = /captcha|search|検索|認証コード|確認コード|搜索|搜尋|검색|验证码|驗證碼|校验码|校驗碼|动态码|動態碼|인증 ?번호|인증 ?코드|보안 ?문자|자동 ?입력 ?방지/i;
 
   for (const el of document.querySelectorAll('input[type="password"]')) el.__mcpWasPassword = true;
 
@@ -84,7 +84,7 @@ export function collectLoginFields() {
     (el) => !isPassword(el) && ['text', 'email', 'tel', 'number', 'url'].includes(el.type) && usable(el),
   );
 
-  const isConfirm = (el) => /confirm|re[-_ ]?enter|re[-_ ]?type|repeat|again|mail[-_]?2(?![a-z0-9])|確認|再入力|もう一度/i.test(`${metaOf(el)} ${labelOf(el)}`);
+  const isConfirm = (el) => /confirm|re[-_ ]?enter|re[-_ ]?type|repeat|again|mail[-_]?2(?![a-z0-9])|確認|再入力|もう一度|确认|再次输入|再次輸入|重复|重複輸入|再输入|再一次|(?<!중복 ?)확인|재입력|다시 ?입력/i.test(`${metaOf(el)} ${labelOf(el)}`);
   // "Type it again" inputs repeat a value that is already recorded.
   const own = texts.filter(
     (el) => !(isConfirm(el) && texts.some((other) => other !== el && !isConfirm(other) && other.value.trim() === el.value.trim())),
@@ -94,9 +94,9 @@ export function collectLoginFields() {
     const hint = `${metaOf(el)} ${labelOf(el)}`;
     if (/username|email/.test(autocompleteOf(el))) return 100;
     if (el.type === 'email') return 80;
-    if (/company|corp|organi[sz]ation|tenant|domain|group|企業|会社|法人|組織|団体|契約/i.test(hint)) return 20;
-    if (/user|login|ユーザ|利用者|ログイン/i.test(hint)) return 70;
-    if (/mail|account|メール|アカウント/i.test(hint)) return 60;
+    if (/company|corp|organi[sz]ation|tenant|domain|group|企業|会社|法人|組織|団体|契約|公司|企业|单位|單位|组织|회사|법인|기업|조직/i.test(hint)) return 20;
+    if (/user|login|ユーザ|利用者|ログイン|用户|用戶|登录|登入|사용자|아이디|로그인/i.test(hint)) return 70;
+    if (/mail|account|メール|アカウント|邮箱|郵箱|邮件|郵件|账号|帳號|账户|帳戶|手机号|手機號|메일|계정/i.test(hint)) return 60;
     if (/id/i.test(hint)) return 30;
     return 10;
   };

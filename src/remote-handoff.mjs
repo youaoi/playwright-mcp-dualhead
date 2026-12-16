@@ -5,7 +5,7 @@ import { CapturedCredentialStore, readLoginInputsFromPage } from './credential-c
 import { isLikelyLoginPath, isLoginComplete } from './handoff.mjs';
 import { watchPassword } from './redact.mjs';
 import { clearSecretInputs, isSameAsPrefilled, markSecretInputs } from './auto-login.mjs';
-import { getMessages } from './i18n.mjs';
+import { LANGS, getMessages, normalizeLang } from './i18n.mjs';
 import { openPublicTunnel, sendWebhookNotification } from './remote-tunnel.mjs';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -14,6 +14,7 @@ const MIN_REMOTE_TTL_SECONDS = 60;
 const MAX_REMOTE_TTL_SECONDS = 900;
 const DENY_REASONS = ['no_account', 'not_now', 'skip_login', 'suspicious', 'rejected'];
 const DENY_NOTE_MAX = 200;
+const DEFAULT_REASON_KEYS = ['defaultHandoffReason', 'defaultLoginReason', 'defaultChallengeReason', 'defaultBwManualReason'];
 
 const KEY_CODES = {
   Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 },
@@ -133,11 +134,22 @@ function escapeHtml(s) {
     .replaceAll('"', '&quot;');
 }
 
+/** Everything the page shows in one language. `reason` is already in that language. */
+function uiStrings(lang, reason) {
+  const msg = getMessages(lang);
+  const fixed = Object.fromEntries(Object.entries(msg).filter(([, value]) => typeof value !== 'function'));
+  return { ...fixed, lang, reason, banner: msg.remoteBannerPending(reason) };
+}
+
+/** JSON safe to embed in an inline script; the reason is text the AI chose. */
+const scriptJson = (value) => JSON.stringify(value).replaceAll('<', '\\u003c');
+
 function buildRemoteUiHtml({ token, reason, lang, viewport }) {
   const msg = getMessages(lang);
+  const strings = uiStrings(lang, reason);
 
   return `<!doctype html>
-<html lang="${lang === 'ja' ? 'ja' : 'en'}" class="notranslate" translate="no">
+<html lang="${lang}" class="notranslate" translate="no">
 <head>
 <meta charset="utf-8" />
 <meta name="google" content="notranslate" />
@@ -192,6 +204,10 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10.5px; font-weight: 700;
   }
   .focus-badge.show { display: inline-block; }
+  .lang-select {
+    flex-shrink: 0; background: #0b1020; color: #cbd5e1; border: 1px solid #334155; border-radius: 6px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; padding: 1px 4px;
+  }
   .stage {
     position: relative;
     flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
@@ -235,13 +251,16 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
 <body>
   <div class="app">
     <div id="topbar" class="bar">
-      <span id="status-msg" class="bar-text">${escapeHtml(msg.remoteBannerPending(reason))}</span>
-      <button id="deny-btn" class="btn deny" type="button">${escapeHtml(msg.buttonDeny)}</button>
-      <button id="done-btn" class="btn">${escapeHtml(msg.buttonLabel)}</button>
+      <span id="status-msg" class="bar-text" data-i18n="banner">${escapeHtml(msg.remoteBannerPending(reason))}</span>
+      <button id="deny-btn" class="btn deny" type="button" data-i18n="buttonDeny">${escapeHtml(msg.buttonDeny)}</button>
+      <button id="done-btn" class="btn" data-i18n="buttonLabel">${escapeHtml(msg.buttonLabel)}</button>
     </div>
     <div class="url-strip">
-      <span id="url-bar" class="url-text">Loading...</span>
+      <span id="url-bar" class="url-text" data-i18n="remoteLoading">${escapeHtml(msg.remoteLoading)}</span>
       <span id="focus-badge" class="focus-badge"></span>
+      <select id="lang-select" class="lang-select" aria-label="${escapeHtml(msg.remoteLanguageLabel)}" data-i18n-aria="remoteLanguageLabel">
+        ${LANGS.map((code) => `<option value="${code}" lang="${code}"${code === lang ? ' selected' : ''}>${escapeHtml(getMessages(code).languageName)}</option>`).join('')}
+      </select>
     </div>
     <div id="save-bar" class="save-bar">
       <span id="save-bar-text" class="save-bar-text"></span>
@@ -249,29 +268,29 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
     </div>
     <div id="preview" class="status-overlay">
       <div class="status-card preview-card">
-        <h3>${escapeHtml(msg.previewTitle)}</h3>
+        <h3 data-i18n="previewTitle">${escapeHtml(msg.previewTitle)}</h3>
         <div id="preview-rows"></div>
         <p id="preview-note" class="pv-note"></p>
         <div class="pv-actions">
-          <button id="preview-back" class="pv-back" type="button">${escapeHtml(msg.previewBack)}</button>
-          <button id="preview-ok" class="pv-ok" type="button">${escapeHtml(msg.previewConfirm)}</button>
+          <button id="preview-back" class="pv-back" type="button" data-i18n="previewBack">${escapeHtml(msg.previewBack)}</button>
+          <button id="preview-ok" class="pv-ok" type="button" data-i18n="previewConfirm">${escapeHtml(msg.previewConfirm)}</button>
         </div>
       </div>
     </div>
     <div id="deny-sheet" class="status-overlay">
       <div class="status-card deny-card">
-        <h3 style="margin:0 0 8px;">${escapeHtml(msg.denyTitle)}</h3>
-        <p style="margin:0 0 8px;color:#94a3b8;overflow-wrap:anywhere;">${escapeHtml(reason)}</p>
+        <h3 style="margin:0 0 8px;" data-i18n="denyTitle">${escapeHtml(msg.denyTitle)}</h3>
+        <p style="margin:0 0 8px;color:#94a3b8;overflow-wrap:anywhere;" data-i18n="reason">${escapeHtml(reason)}</p>
         ${['', ...DENY_REASONS]
           .map(
             (reason) =>
-              `<label><input type="radio" name="deny-reason" value="${reason}"${reason ? '' : ' checked'} />${escapeHtml(msg.denyReasons[reason])}</label>`,
+              `<label><input type="radio" name="deny-reason" value="${reason}"${reason ? '' : ' checked'} /><span data-deny-reason="${reason}">${escapeHtml(msg.denyReasons[reason])}</span></label>`,
           )
           .join('')}
-        <input id="deny-note" class="text-input" type="text" maxlength="${DENY_NOTE_MAX}" autocomplete="off" placeholder="${escapeHtml(msg.denyNotePlaceholder)}" />
+        <input id="deny-note" class="text-input" type="text" maxlength="${DENY_NOTE_MAX}" autocomplete="off" placeholder="${escapeHtml(msg.denyNotePlaceholder)}" data-i18n-placeholder="denyNotePlaceholder" />
         <div class="deny-actions">
-          <button id="deny-back" class="btn sec" type="button">${escapeHtml(msg.denyBack)}</button>
-          <button id="deny-send" class="btn deny" type="button">${escapeHtml(msg.denySend)}</button>
+          <button id="deny-back" class="btn sec" type="button" data-i18n="denyBack">${escapeHtml(msg.denyBack)}</button>
+          <button id="deny-send" class="btn deny" type="button" data-i18n="denySend">${escapeHtml(msg.denySend)}</button>
         </div>
       </div>
     </div>
@@ -282,8 +301,8 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
     <div class="controls">
       <form id="text-form" class="text-form">
         <input id="text-input" class="text-input" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${escapeHtml(msg.remoteInputPlaceholder)}" />
-        <button id="mask-btn" class="btn sec" type="button" style="display:none;padding:7px 9px;" aria-label="Toggle visibility">👁</button>
-        <button class="btn" type="submit">${escapeHtml(msg.remoteSendText)}</button>
+        <button id="mask-btn" class="btn sec" type="button" style="display:none;padding:7px 9px;" aria-label="${escapeHtml(msg.remoteToggleVisibility)}" data-i18n-aria="remoteToggleVisibility">👁</button>
+        <button class="btn" type="submit" data-i18n="remoteSendText">${escapeHtml(msg.remoteSendText)}</button>
       </form>
       <button id="tab-btn" class="btn sec" type="button">Tab</button>
       <button id="enter-btn" class="btn sec" type="button">Enter</button>
@@ -294,8 +313,8 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
   </div>
   <div id="overlay" class="status-overlay">
     <div class="status-card">
-      <h3 id="overlay-title" style="margin:0 0 8px;">${escapeHtml(msg.remoteCompletedTitle)}</h3>
-      <p id="overlay-sub" style="margin:0;color:#94a3b8;font-size:13px;">${escapeHtml(msg.remoteCompletedBody)}</p>
+      <h3 id="overlay-title" style="margin:0 0 8px;" data-i18n="remoteCompletedTitle">${escapeHtml(msg.remoteCompletedTitle)}</h3>
+      <p id="overlay-sub" style="margin:0;color:#94a3b8;font-size:13px;" data-i18n="remoteCompletedBody">${escapeHtml(msg.remoteCompletedBody)}</p>
     </div>
   </div>
   <script>
@@ -323,16 +342,15 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       const preview = document.getElementById('preview');
       const denyBtn = document.getElementById('deny-btn');
       const denySheet = document.getElementById('deny-sheet');
-      let pendingSaveLabel = '';
+      let saveMode = 'create';
+      let previewPending = false;
       const overlayTitle = document.getElementById('overlay-title');
       const overlaySub = document.getElementById('overlay-sub');
 
-      const defaultPlaceholder = ${JSON.stringify(msg.remoteInputPlaceholder)};
-      const focusPrefix = ${JSON.stringify(msg.remoteFocusPrefix)};
-      const fallbackFieldLabel = ${JSON.stringify(msg.remoteInputFieldFallback)};
-      const saveBwCreateBtnLabel = ${JSON.stringify(msg.saveBwCreateBtn)};
-      const saveBwOverwriteBtnLabel = ${JSON.stringify(msg.saveBwOverwriteBtn)};
-      const saveBwSavingBtnLabel = ${JSON.stringify(msg.saveBwSavingBtn)};
+      const langSelect = document.getElementById('lang-select');
+      let strings = ${scriptJson(strings)};
+      let lastFocus = null;
+      let showingDesktop = false;
 
       let touchStartX = null;
       let touchStartY = null;
@@ -363,9 +381,10 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       };
 
       const updateFocusUi = (focusInfo) => {
+        lastFocus = focusInfo;
         if (focusInfo && focusInfo.isInput) {
-          const label = focusInfo.label || fallbackFieldLabel;
-          focusBadge.textContent = focusPrefix + ' ' + label;
+          const label = focusInfo.label || strings.remoteInputFieldFallback;
+          focusBadge.textContent = strings.remoteFocusPrefix + ' ' + label;
           focusBadge.classList.add('show');
           textInput.classList.add('focused-target');
           textInput.placeholder = label + '...';
@@ -382,7 +401,7 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
           focusBadge.textContent = '';
           focusBadge.classList.remove('show');
           textInput.classList.remove('focused-target');
-          textInput.placeholder = defaultPlaceholder;
+          textInput.placeholder = strings.remoteInputPlaceholder;
           isPasswordFocus = false;
           maskRevealed = false;
           maskBtn.style.display = 'none';
@@ -400,9 +419,8 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
         }
         lastViewportWidth = w;
         const useDesktop = viewMode === 'desktop' || (viewMode === 'auto' && w >= 720);
-        viewBtn.textContent = useDesktop
-          ? ${JSON.stringify(msg.remoteViewMobile)}
-          : ${JSON.stringify(msg.remoteViewDesktop)};
+        showingDesktop = useDesktop;
+        viewBtn.textContent = useDesktop ? strings.remoteViewMobile : strings.remoteViewDesktop;
         if (useDesktop) {
           send({ type: 'viewport', mode: 'desktop' });
         } else {
@@ -410,9 +428,30 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
         }
       };
 
+      const saveButtonLabel = () => (saveMode === 'overwrite' ? strings.saveBwOverwriteBtn : strings.saveBwCreateBtn);
+
+      const applyStrings = () => {
+        document.documentElement.lang = strings.lang;
+        document.title = strings.remoteTitle;
+        for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = strings[el.dataset.i18n];
+        for (const el of document.querySelectorAll('[data-i18n-placeholder]')) el.placeholder = strings[el.dataset.i18nPlaceholder];
+        for (const el of document.querySelectorAll('[data-i18n-aria]')) el.setAttribute('aria-label', strings[el.dataset.i18nAria]);
+        for (const el of document.querySelectorAll('[data-deny-reason]')) el.textContent = strings.denyReasons[el.dataset.denyReason];
+        // These depend on what is happening now; the server sends the save offer again.
+        saveBwBtn.textContent = previewPending ? strings.saveBwSavingBtn : saveButtonLabel();
+        // Its rows are in the previous language; opening it again shows the new one.
+        preview.classList.remove('show');
+        if (doneBtn.disabled) doneBtn.textContent = strings.buttonSaving;
+        viewBtn.textContent = showingDesktop ? strings.remoteViewMobile : strings.remoteViewDesktop;
+        updateFocusUi(lastFocus);
+      };
+      viewBtn.textContent = strings.remoteViewDesktop;
+
       ws.onopen = () => {
+        if (langSelect.value !== strings.lang) send({ type: 'lang', lang: langSelect.value });
         sendViewport(true);
       };
+      langSelect.addEventListener('change', () => send({ type: 'lang', lang: langSelect.value }));
 
       window.addEventListener('resize', () => {
         clearTimeout(resizeTimer);
@@ -442,8 +481,14 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
             ctx.drawImage(img, 0, 0);
           };
           img.src = 'data:image/jpeg;base64,' + msg.data;
+        } else if (msg.type === 'i18n') {
+          strings = msg.strings;
+          applyStrings();
         } else if (msg.type === 'meta') {
-          if (msg.url) urlBar.textContent = msg.url;
+          if (msg.url) {
+            urlBar.textContent = msg.url;
+            delete urlBar.dataset.i18n;
+          }
           if (msg.done) {
             topbar.className = 'bar done';
             doneBtn.className = 'btn done-btn';
@@ -454,11 +499,12 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
         } else if (msg.type === 'saveOffer') {
           if (msg.visible) {
             const isWarn = msg.mode === 'overwrite';
+            saveMode = msg.mode;
             saveBar.className = isWarn ? 'save-bar show warn' : 'save-bar show';
             saveBarText.textContent = msg.hint || '';
             if (!saveBwBtn.disabled) {
               saveBwBtn.className = isWarn ? 'btn warn' : 'btn save-bw';
-              saveBwBtn.textContent = isWarn ? saveBwOverwriteBtnLabel : saveBwCreateBtnLabel;
+              saveBwBtn.textContent = saveButtonLabel();
             }
           } else {
             saveBar.className = 'save-bar';
@@ -466,8 +512,9 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
           }
         } else if (msg.type === 'savePreview') {
           saveBwBtn.disabled = false;
-          saveBwBtn.textContent = pendingSaveLabel;
-          renderPreviewRows(document.getElementById('preview-rows'), msg.rows || [], ${JSON.stringify(msg.previewShow)});
+          previewPending = false;
+          saveBwBtn.textContent = saveButtonLabel();
+          renderPreviewRows(document.getElementById('preview-rows'), msg.rows || [], strings.previewShow);
           document.getElementById('preview-note').textContent = msg.error || msg.note || '';
           document.getElementById('preview-ok').style.display = msg.error ? 'none' : '';
           preview.classList.add('show');
@@ -482,8 +529,8 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
 
       ws.onclose = (ev) => {
         if (ev.code === 4001) {
-          overlayTitle.textContent = ${JSON.stringify(msg.remoteBusyTitle)};
-          overlaySub.textContent = ${JSON.stringify(msg.remoteBusyBody)};
+          overlayTitle.textContent = strings.remoteBusyTitle;
+          overlaySub.textContent = strings.remoteBusyBody;
           overlay.classList.add('show');
         }
       };
@@ -564,14 +611,13 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
       document.getElementById('bksp-btn').addEventListener('click', () => send({ type: 'key', key: 'Backspace' }));
       document.getElementById('reload-btn').addEventListener('click', () => send({ type: 'reload' }));
       viewBtn.addEventListener('click', () => {
-        const currentlyDesktop = viewBtn.textContent === ${JSON.stringify(msg.remoteViewMobile)};
-        viewMode = currentlyDesktop ? 'mobile' : 'desktop';
+        viewMode = showingDesktop ? 'mobile' : 'desktop';
         sendViewport(true);
       });
       doneBtn.addEventListener('click', () => {
         doneBtn.disabled = true;
         saveBwBtn.disabled = true;
-        doneBtn.textContent = ${JSON.stringify(msg.buttonSaving)};
+        doneBtn.textContent = strings.buttonSaving;
         send({ type: 'finish', saveToBitwarden: false });
       });
       denyBtn.addEventListener('click', () => denySheet.classList.add('show'));
@@ -588,9 +634,9 @@ function buildRemoteUiHtml({ token, reason, lang, viewport }) {
         });
       });
       saveBwBtn.addEventListener('click', () => {
-        pendingSaveLabel = saveBwBtn.textContent;
+        previewPending = true;
         saveBwBtn.disabled = true;
-        saveBwBtn.textContent = saveBwSavingBtnLabel;
+        saveBwBtn.textContent = strings.saveBwSavingBtn;
         send({ type: 'previewSave' });
       });
       document.getElementById('preview-back').addEventListener('click', () => preview.classList.remove('show'));
@@ -646,6 +692,7 @@ export async function startRemoteHandoff({
   credentialSave = null,
   onClientConnect,
   onDeny,
+  onLangChange,
   prefilled = null,
 }) {
   if (!page) {
@@ -656,8 +703,12 @@ export async function startRemoteHandoff({
     return activeRemoteSession.handle;
   }
 
-  const msg = getMessages(lang);
+  let uiLang = normalizeLang(lang) ?? 'en';
+  let msg = getMessages(uiLang);
   const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : msg.defaultHandoffReason;
+  // Our own default reasons follow the page's language; text from the AI stays as written.
+  const reasonKey = DEFAULT_REASON_KEYS.find((key) => LANGS.some((code) => getMessages(code)[key] === cleanReason));
+  const shownReason = () => (reasonKey ? msg[reasonKey] : cleanReason);
   const effectiveTtl = clampRemoteTtlSeconds(ttlSeconds);
   const token = crypto.randomBytes(24).toString('base64url');
   const originalViewport = typeof page.viewportSize === 'function' ? page.viewportSize() : null;
@@ -888,7 +939,7 @@ export async function startRemoteHandoff({
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store, no-cache, must-revalidate',
       });
-      res.end(buildRemoteUiHtml({ token, reason: cleanReason, lang, viewport }));
+      res.end(buildRemoteUiHtml({ token, reason: shownReason(), lang: uiLang, viewport }));
       return;
     }
     res.writeHead(404, {
@@ -1203,6 +1254,14 @@ export async function startRemoteHandoff({
             await pushFreshFrame();
           }
         }
+      } else if (ev.type === 'lang') {
+        if (!LANGS.includes(ev.lang) || ev.lang === uiLang) return;
+        uiLang = ev.lang;
+        msg = getMessages(uiLang);
+        onLangChange?.(uiLang);
+        sendToClient({ type: 'i18n', strings: uiStrings(uiLang, shownReason()) });
+        if (completionSent) sendToClient({ type: 'meta', url: page.url(), done: true, message: msg.bannerDone });
+        await pushSaveOffer();
       } else if (ev.type === 'reload') {
         await page.reload({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
         sendToClient({ type: 'meta', url: page.url() });
@@ -1314,9 +1373,9 @@ export async function startRemoteHandoff({
   if (notifyWebhook) {
     void sendWebhookNotification(notifyWebhook, {
       title: msg.remoteTitle,
-      message: `${cleanReason}\n${shareUrl}`,
+      message: `${shownReason()}\n${shareUrl}`,
       url: shareUrl,
-      reason: cleanReason,
+      reason: shownReason(),
     }).catch((err) => {
       console.error(`[playwright-mcp-dualhead] Webhook notification failed: ${err.message}`);
     });
