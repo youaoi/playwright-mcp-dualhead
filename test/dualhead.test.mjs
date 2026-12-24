@@ -39,7 +39,7 @@ import {
   startRemoteHandoff,
   takeRemoteDenial,
 } from '../src/remote-handoff.mjs';
-import { redactText, redactToolResult, rememberPassword, watchPassword } from '../src/redact.mjs';
+import { containsKnownPassword, redactText, redactToolResult, rememberPassword, watchPassword } from '../src/redact.mjs';
 import { createLoginGuard, loginGuardPath, resetLoginGuard } from '../src/login-guard.mjs';
 import { renderSavePreviewHtml } from '../src/save-preview.mjs';
 import { LANGS, getMessages, resolveLang } from '../src/i18n.mjs';
@@ -1798,6 +1798,22 @@ test('nothing is typed when the inputs cannot be told apart, and captcha goes to
   }
 });
 
+/**
+ * A free port whose digits do not contain a password this process remembers.
+ * Tool results hide remembered passwords, so a port such as 43217 would turn the
+ * handoff URL into "http://127.0.0.1:<secret>password</secret>7/..." after an
+ * earlier test remembered the PIN 4321.
+ */
+async function freePortOutsideKnownPasswords() {
+  for (;;) {
+    const probe = net.createServer();
+    await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+    const { port } = probe.address();
+    await new Promise((r) => probe.close(r));
+    if (!containsKnownPassword(String(port))) return port;
+  }
+}
+
 /** A local site plus an HTTP MCP server using a one-entry credential index. */
 async function withMcp(pages, options, run) {
   const site = nodeHttp.createServer((req, res) => {
@@ -1810,7 +1826,7 @@ async function withMcp(pages, options, run) {
   const entry = { provider: 'bitwarden', itemId: 's1', name: 'Local', hosts: ['127.0.0.1'], username: 'taro', password: 'pw-local-1', revisionDate: 'r1' };
   fs.writeFileSync(credentialsPath, JSON.stringify({ entries: [entry] }));
   const srv = await startHttpMcpServer({
-    httpPort: 0, httpHost: '127.0.0.1', apiKey: 'k', autoUa: false, notify: false, startupUnlock: false, credentialsPath, ...options,
+    httpPort: 0, httpHost: '127.0.0.1', apiKey: 'k', autoUa: false, notify: false, startupUnlock: false, credentialsPath, remotePort: await freePortOutsideKnownPasswords(), ...options,
   });
   let session;
   let id = 0;
