@@ -39,7 +39,7 @@ import {
   startRemoteHandoff,
   takeRemoteDenial,
 } from '../src/remote-handoff.mjs';
-import { redactText, redactToolResult, rememberPassword, watchPassword } from '../src/redact.mjs';
+import { forgetRememberedPasswords, redactText, redactToolResult, rememberPassword, watchPassword } from '../src/redact.mjs';
 import { createLoginGuard, loginGuardPath, resetLoginGuard } from '../src/login-guard.mjs';
 import { renderSavePreviewHtml } from '../src/save-preview.mjs';
 import { LANGS, getMessages, resolveLang } from '../src/i18n.mjs';
@@ -1800,6 +1800,9 @@ test('nothing is typed when the inputs cannot be told apart, and captcha goes to
 
 /** A local site plus an HTTP MCP server using a one-entry credential index. */
 async function withMcp(pages, options, run) {
+  // Tool results hide every password this process remembers, so a leftover PIN such as 4321 would turn
+  // the random handoff port 43217 into "<secret>password</secret>7" and break the handoff URL. Start clean.
+  forgetRememberedPasswords();
   const site = nodeHttp.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(pages[req.url.split('?')[0]] || '<title>home</title><p>ok</p>');
@@ -2593,13 +2596,13 @@ test('the usage log records what was done and where, never a value', async () =>
 });
 
 test('protection covers every tab, hidden copies, key names and unreadable targets', async () => {
-  rememberPassword('pw-hidden-123');
   const pages = {
     '/filled': FILLED,
     '/empty': '<input type="password" name="p"><label>Password <input name="q"></label>',
     '/confirm': '<form><input type="hidden" name="password" value="pw-hidden-123"><button>登録</button></form>',
   };
   await withMcp(pages, {}, async ({ call, origin }) => {
+    rememberPassword('pw-hidden-123');
     await call('browser_navigate', { url: `${origin}/filled` });
     await call('browser_tabs', { action: 'new' });
     await call('browser_navigate', { url: `${origin}/empty` });
