@@ -39,7 +39,7 @@ import {
   startRemoteHandoff,
   takeRemoteDenial,
 } from '../src/remote-handoff.mjs';
-import { containsKnownPassword, redactText, redactToolResult, rememberPassword, watchPassword } from '../src/redact.mjs';
+import { forgetRememberedPasswords, redactText, redactToolResult, rememberPassword, watchPassword } from '../src/redact.mjs';
 import { createLoginGuard, loginGuardPath, resetLoginGuard } from '../src/login-guard.mjs';
 import { renderSavePreviewHtml } from '../src/save-preview.mjs';
 import { LANGS, getMessages, resolveLang } from '../src/i18n.mjs';
@@ -1798,24 +1798,11 @@ test('nothing is typed when the inputs cannot be told apart, and captcha goes to
   }
 });
 
-/**
- * A free port whose digits do not contain a password this process remembers.
- * Tool results hide remembered passwords, so a port such as 43217 would turn the
- * handoff URL into "http://127.0.0.1:<secret>password</secret>7/..." after an
- * earlier test remembered the PIN 4321.
- */
-async function freePortOutsideKnownPasswords() {
-  for (;;) {
-    const probe = net.createServer();
-    await new Promise((r) => probe.listen(0, '127.0.0.1', r));
-    const { port } = probe.address();
-    await new Promise((r) => probe.close(r));
-    if (!containsKnownPassword(String(port))) return port;
-  }
-}
-
 /** A local site plus an HTTP MCP server using a one-entry credential index. */
 async function withMcp(pages, options, run) {
+  // Tool results hide every password this process remembers, so a leftover PIN such as 4321 would turn
+  // the random handoff port 43217 into "<secret>password</secret>7" and break the handoff URL. Start clean.
+  forgetRememberedPasswords();
   const site = nodeHttp.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(pages[req.url.split('?')[0]] || '<title>home</title><p>ok</p>');
@@ -1826,7 +1813,7 @@ async function withMcp(pages, options, run) {
   const entry = { provider: 'bitwarden', itemId: 's1', name: 'Local', hosts: ['127.0.0.1'], username: 'taro', password: 'pw-local-1', revisionDate: 'r1' };
   fs.writeFileSync(credentialsPath, JSON.stringify({ entries: [entry] }));
   const srv = await startHttpMcpServer({
-    httpPort: 0, httpHost: '127.0.0.1', apiKey: 'k', autoUa: false, notify: false, startupUnlock: false, credentialsPath, remotePort: await freePortOutsideKnownPasswords(), ...options,
+    httpPort: 0, httpHost: '127.0.0.1', apiKey: 'k', autoUa: false, notify: false, startupUnlock: false, credentialsPath, ...options,
   });
   let session;
   let id = 0;
@@ -2609,13 +2596,13 @@ test('the usage log records what was done and where, never a value', async () =>
 });
 
 test('protection covers every tab, hidden copies, key names and unreadable targets', async () => {
-  rememberPassword('pw-hidden-123');
   const pages = {
     '/filled': FILLED,
     '/empty': '<input type="password" name="p"><label>Password <input name="q"></label>',
     '/confirm': '<form><input type="hidden" name="password" value="pw-hidden-123"><button>登録</button></form>',
   };
   await withMcp(pages, {}, async ({ call, origin }) => {
+    rememberPassword('pw-hidden-123');
     await call('browser_navigate', { url: `${origin}/filled` });
     await call('browser_tabs', { action: 'new' });
     await call('browser_navigate', { url: `${origin}/empty` });

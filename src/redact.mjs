@@ -18,6 +18,11 @@ export function rememberPassword(value, { ttlMs = Infinity } = {}) {
   }
 }
 
+/** Forget every remembered password. Tests call this so one test's values do not hide another's output. */
+export function forgetRememberedPasswords() {
+  knownPasswords.clear();
+}
+
 /**
  * Redact whatever getValue() currently returns (a password being captured during
  * a handoff). Call the returned function when the session ends to keep the final
